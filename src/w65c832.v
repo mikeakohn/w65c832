@@ -193,6 +193,11 @@ wire flag_i;
 wire flag_z;
 wire flag_c;
 
+// in emulation mode the stack stays in page 1 (S = 01xx), as on the
+// 6502/65C02/65816 (S used to run from 0x0100 down to 0x00ff).
+wire [15:0] sp_dec = is_emulation_8 ? { 8'h01, sp[7:0] - 8'd1 } : sp - 16'd1;
+wire [15:0] sp_inc = is_emulation_8 ? { 8'h01, sp[7:0] + 8'd1 } : sp + 16'd1;
+
 assign flag_pending_interrupt = flags[FLAG_PENDING_INTERRUPT];
 assign flag_e16 = flags[FLAG_E16];
 assign flag_e8  = flags[FLAG_E8];
@@ -462,6 +467,17 @@ always @(posedge raw_clk) begin
   endcase
 end
 `endif
+
+// N and Z from a value of the given size (used by the pull instructions).
+task set_nz(input [31:0] v, input [2:0] size);
+  begin
+    case (size)
+      SIZE_8:  begin flags[FLAG_Z] <= v[7:0]  == 0; flags[FLAG_N] <= v[7];  end
+      SIZE_16: begin flags[FLAG_Z] <= v[15:0] == 0; flags[FLAG_N] <= v[15]; end
+      default: begin flags[FLAG_Z] <= v[31:0] == 0; flags[FLAG_N] <= v[31]; end
+    endcase
+  end
+endtask
 
 // BRK/COP entry. Skips the signature byte, pushes (PBR,) PC and P, sets
 // I, clears D (65C02/65816), PBR = 0, then PUSH_2 reads the vector at ea.
@@ -876,11 +892,16 @@ always @(posedge clk) begin
                       end
                     OP_TXS:
                       begin
-                        // FIXME: Are the sizes here correct?
-                        if (size_x == SIZE_8)
-                          sp[7:0] <= reg_x[7:0];
+                        // 65816 rules. Emulation: S = $01xx.
+                        // Native with 8-bit X: S = $00xx (the old S high
+                        // byte used to be kept). 16/32-bit X: S = X[15:0]
+                        // (S is 16 bits in this core).
+                        if (is_emulation_8)
+                          sp <= { 8'h01, reg_x[7:0] };
+                        else if (size_x == SIZE_8)
+                          sp <= { 8'h00, reg_x[7:0] };
                         else
-                          sp <= reg_x;
+                          sp <= reg_x[15:0];
 
                         state <= STATE_FETCH_OP_0;
                       end
@@ -969,28 +990,48 @@ always @(posedge clk) begin
                         end
                     endcase
 
+                    // PHD/PLD move 2 bytes, PHK/PHB/PLB 1 byte (these were
+                    // swapped: PHD pushed 1 byte, PHK/PHB/PLB 2).
                     if (aaa == OP_RTL)
                       size_imm <= 3;
                     else
-                      size_imm <= aaa == OP_PHD ? SIZE_8 : SIZE_16;
+                      size_imm <= (aaa == OP_PHD || aaa == OP_PLD) ? 2 : 1;
                   end
                 3'b110:
                   begin
                     case (aaa)
+                      // TCS/TCD always move 16 bits (65816), in emulation
+                      // S stays in page 1. They used to move only 8 bits when M = 1.
                       OP_TCS:
-                        if (size_m == SIZE_8)
-                          sp[7:0] <= reg_a[7:0];
-                        else
-                          sp[15:0] <= reg_a[15:0];
+                        sp[15:0] <= is_emulation_8 ? { 8'h01, reg_a[7:0] } : reg_a[15:0];
+                      // TSC/TDC always move all 16 bits of S/D into
+                      // the accumulator and set N/Z from that 16-bit value
+                      // (65816). With an 8 or 16-bit A the 16-bit "C" =
+                      // A[15:0] is written (A[31:16] kept, as for every other
+                      // 8/16-bit A write in this core); with a 32-bit A the
+                      // value is zero-extended to 32 bits. They used to write only
+                      // size_m bits (8 when M = 1) through WRITEBACK_A.
                       OP_TSC:
-                        result <= sp;
+                        begin
+                          if (size_m == SIZE_32)
+                            reg_a <= { 16'h0000, sp };
+                          else
+                            reg_a[15:0] <= sp;
+                          set_nz({ 16'h0000, sp }, SIZE_16);
+                        end
                       OP_TCD:
-                        if (size_m == SIZE_8)
-                          dr[7:0] <= reg_a[7:0];
-                        else
+                        begin
                           dr[15:0] <= reg_a[15:0];
+                          set_nz(reg_a, SIZE_16); // TCD sets N/Z (16-bit)
+                        end
                       OP_TDC:
-                        result <= dr;
+                        begin
+                          if (size_m == SIZE_32)
+                            reg_a <= { 16'h0000, dr };
+                          else
+                            reg_a[15:0] <= dr;
+                          set_nz({ 16'h0000, dr }, SIZE_16);
+                        end
                       OP_TXY:
                         result <= reg_x;
                       OP_TYX:
@@ -1013,8 +1054,6 @@ always @(posedge clk) begin
 
                     if (aaa == OP_STP)
                       state <= STATE_HALTED; // was overridden by FETCH_OP_0 below (STP was a NOP)
-                    else if (aaa == OP_TDC || aaa == OP_TSC)
-                      state <= STATE_WRITEBACK_A;
                     else if (aaa == OP_TYX)
                       state <= STATE_WRITEBACK_X;
                     else if (aaa == OP_TXY)
@@ -1285,7 +1324,7 @@ always @(posedge clk) begin
           if (aaa == OP_JMP || aaa == OP_JMP_IND) begin
             state <= STATE_FETCH_OP_0;
           end else if (aaa == OP_JSR && bbb == 3'b000) begin
-            result <= pc[15:0];
+            result <= pc[15:0] - 16'd1; // JSR pushes the address of its last byte
             state <= STATE_PUSH_0;
           end else begin
             state <= STATE_EXECUTE_00_1;
@@ -1680,7 +1719,7 @@ always @(posedge clk) begin
           endcase
 
           push_count <= push_count - 1;
-          sp <= sp - 1;
+          sp <= sp_dec; // page-1 wrap in emulation mode
           state <= STATE_PUSH_2;
         end
       STATE_PUSH_2:
@@ -1702,10 +1741,10 @@ always @(posedge clk) begin
         end
       STATE_POP_0:
         begin
-          mem_address <= sp + 1;
+          mem_address <= sp_inc; // page-1 wrap in emulation mode
           mem_bus_enable <= 1;
           pop_count <= pop_count + 1;
-          sp <= sp + 1;
+          sp <= sp_inc;
           state <= STATE_POP_1;
         end
       STATE_POP_1:
@@ -1731,7 +1770,7 @@ always @(posedge clk) begin
               case (bbb)
                 3'b000:
                   case (aaa)
-                    OP_RTS: pc[15:0] <= source[15:0];
+                    OP_RTS: pc[15:0] <= source[15:0] + 16'd1; // pulled address + 1
                   endcase
                 3'b010:
                   case (aaa)
@@ -1766,12 +1805,18 @@ always @(posedge clk) begin
               case (bbb)
                 3'b010:
                   case (aaa)
-                    OP_RTL: { pbr, pc } <= source[23:0];
+                    OP_RTL: begin pbr <= source[23:16]; pc <= source[15:0] + 16'd1; end // + 1
                     OP_PLD: dr <= source;
                     OP_PLB: dbr <= source;
                   endcase
               endcase
           endcase
+
+          // PLA, PLX, PLY, PLB, PLD set N and Z (they used to leave them unchanged).
+          if (cc == 2'b00 && bbb == 3'b010 && aaa == OP_PLA) set_nz(source, size_m);
+          if (cc == 2'b10 && bbb == 3'b110 && (aaa == OP_PLX || aaa == OP_PLY)) set_nz(source, size_x);
+          if (cc == 2'b11 && bbb == 3'b010 && aaa == OP_PLB) set_nz(source, SIZE_8);
+          if (cc == 2'b11 && bbb == 3'b010 && aaa == OP_PLD) set_nz(source, SIZE_16);
 
           state <= STATE_FETCH_OP_0;
         end
@@ -1779,7 +1824,7 @@ always @(posedge clk) begin
         begin
           pbr <= source[23:16];
           pc[15:0] <= source[15:0];
-          result <= { pbr, pc[15:0] };
+          result <= { pbr, pc[15:0] - 16'd1 }; // JSL pushes PC-1
           size_imm <= 3;
 
           if (aaa == OP_JSL)
@@ -1789,8 +1834,12 @@ always @(posedge clk) begin
         end
       STATE_CALC_PER:
         begin
-          //result <= pc[15:0] + source[15:0];
-          result <= source[15:0];
+          // PER (0x62) pushes PC + 16-bit displacement; PEA/PEI push
+          // the operand (PER used to push the raw displacement).
+          if (cc == 2'b10)
+            result <= pc[15:0] + source[15:0];
+          else
+            result <= source[15:0];
           state <= STATE_PUSH_0;
         end
       STATE_CALC_PEI_0:
@@ -1808,10 +1857,10 @@ always @(posedge clk) begin
         end
       STATE_RTI_0:
         begin
-          mem_address <= sp + 1;
+          mem_address <= sp_inc; // page-1 wrap in emulation mode
           mem_bus_enable <= 1;
           immediate_count <= immediate_count + 1;
-          sp <= sp + 1;
+          sp <= sp_inc;
           state <= STATE_RTI_1;
         end
       STATE_RTI_1:
@@ -2008,7 +2057,7 @@ always @(posedge clk) begin
             if (aaa[2] == 1) begin
               // JSR.
               size_imm <= 2;
-              result <= pc[15:0];
+              result <= pc[15:0] - 16'd1; // JSR (abs,X) pushes PC-1
               state <= STATE_PUSH_0;
             end else begin
               state <= STATE_FETCH_OP_0;
