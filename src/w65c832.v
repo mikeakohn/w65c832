@@ -281,6 +281,7 @@ parameter STATE_JMP_ABS_0         = 53;
 parameter STATE_JMP_ABS_1         = 54;
 parameter STATE_JMP_ABS_2         = 55;
 parameter STATE_JMP_ABS_3         = 56;
+parameter STATE_DECIMAL           = 57; // decimal ADC/SBC, one BCD digit per step
 
 parameter STATE_ERROR             = 62;
 parameter STATE_HALTED            = 63;
@@ -459,6 +460,36 @@ always @(posedge raw_clk) begin
 end
 `endif
 
+// decimal mode ADC/SBC for 8, 16 and 32-bit operands. Digit by digit,
+// following the 65C816 (Bruce Clark, "Decimal Mode", 6502.org):
+//   ADC: s = a + b + c; if s >= 10 then digit = s + 6, carry 1.
+//        V from the signed sum before the top digit is adjusted (his Seq. 2).
+//   SBC: s = a - b - borrow; if s < 0 then digit = s - 6, borrow 1 (Seq. 3).
+//        C and V are those of the binary subtraction.
+// N and Z come from the value (65C02/65816).
+// STATE_EXECUTE_01_1 computes the binary result as usual; with D = 1 the
+// core then runs STATE_DECIMAL once per BCD digit (2, 4 or 8 steps, low digit
+// first) and goes on to WRITEBACK_A, where dec_c/dec_v replace C and V. (All
+// digits in one combinational function made an 8-digit carry chain that
+// limited the clock to about 17 MHz on a Gowin GW1NR-9.)
+reg dec_op;     // this instruction is a decimal ADC/SBC
+reg dec_c;      // decimal C (6502 meaning: 1 = carry / no borrow)
+reg dec_v;      // decimal V
+reg dec_cy;     // digit carry (ADC) or borrow (SBC) into digit dec_i
+reg [2:0] dec_i;
+wire       dec_sub = (aaa == OP_SBC);
+wire [3:0] dec_a_d = temp[{ dec_i, 2'b00 } +: 4];
+wire [3:0] dec_b_d = source[{ dec_i, 2'b00 } +: 4];
+wire [5:0] dec_t = dec_sub ? { 2'b00, dec_a_d } - { 2'b00, dec_b_d } - { 5'd0, dec_cy }
+                           : { 2'b00, dec_a_d } + { 2'b00, dec_b_d } + { 5'd0, dec_cy };
+wire       dec_adj = dec_sub ? dec_t[5] : (dec_t >= 6'd10);
+wire [3:0] dec_r_d = dec_sub ? (dec_adj ? dec_t[3:0] - 4'd6 : dec_t[3:0])
+                             : (dec_adj ? dec_t[3:0] + 4'd6 : dec_t[3:0]);
+wire       dec_last = { 1'b0, dec_i } == { size_m, 1'b0 } - 4'd1;
+wire       dec_a_msb = size_m == SIZE_8 ? temp[7]   : size_m == SIZE_16 ? temp[15]   : temp[31];
+wire       dec_b_msb = size_m == SIZE_8 ? source[7] : size_m == SIZE_16 ? source[15] : source[31];
+wire       dec_r_msb = size_m == SIZE_8 ? result[7] : size_m == SIZE_16 ? result[15] : result[31];
+
 // This block is the main CPU instruction execute state machine.
 always @(posedge clk) begin
   if (!button_reset)
@@ -528,6 +559,7 @@ always @(posedge clk) begin
           ea_indirect <= 0;
           size_imm <= size_m;
           is_sub <= 0;
+          dec_op <= 0;
           affects_v <= 0;
           affects_c <= 0;
           affects_n <= 1;
@@ -1170,7 +1202,10 @@ always @(posedge clk) begin
             OP_EOR: result <= temp ^ source;
             OP_ADC:
               begin
+                // Decimal mode (D was ignored): STATE_DECIMAL below.
                 result <= temp + source + flag_c;
+                dec_op <= flag_d;
+                dec_cy <= flag_c;
                 affects_c <= 1;
                 affects_v <= 1;
               end
@@ -1195,7 +1230,10 @@ always @(posedge clk) begin
               end
             OP_SBC:
               begin
+                // Decimal mode (D was ignored): STATE_DECIMAL below.
                 result <= temp - source - 1 + flag_c;
+                dec_op <= flag_d;
+                dec_cy <= ~flag_c;
                 is_sub <= 1;
                 affects_c <= 1;
                 affects_v <= 1;
@@ -1203,10 +1241,31 @@ always @(posedge clk) begin
           endcase
 
           // wb_state should always be STATE_WRITEBACK_A.
+          dec_i <= 0;
           if (aaa == OP_STA && bbb != 3'b010)
             state <= STATE_WRITEBACK_MEM_0;
+          else if (flag_d && (aaa == OP_ADC || aaa == OP_SBC))
+            state <= STATE_DECIMAL;
           else
             state <= wb_state;
+        end
+      STATE_DECIMAL:
+        begin
+          // one BCD digit of a decimal ADC/SBC (see dec_* above). The
+          // first step still sees the binary result: SBC takes V from it.
+          if (dec_i == 0) begin
+            result <= 0;
+            if (dec_sub) dec_v <= (dec_a_msb != dec_b_msb) && (dec_r_msb != dec_a_msb);
+          end
+          result[{ dec_i, 2'b00 } +: 4] <= dec_r_d;
+          dec_cy <= dec_adj;
+          if (dec_last) begin
+            dec_c <= dec_sub ? ~dec_adj : dec_adj;
+            if (!dec_sub) dec_v <= (dec_a_msb == dec_b_msb) && (dec_t[3] != dec_a_msb);
+            state <= wb_state;
+          end else begin
+            dec_i <= dec_i + 3'd1;
+          end
         end
       STATE_EXECUTE_10_0:
         begin
@@ -1302,6 +1361,12 @@ always @(posedge clk) begin
                 if (affects_v) flags[FLAG_V] <= temp[31] == (source[31] ^ is_sub) && result[31] != temp[31];
               end
           endcase
+
+          // decimal ADC/SBC: C and V from the BCD unit.
+          if (dec_op) begin
+            flags[FLAG_C] <= dec_c;
+            flags[FLAG_V] <= dec_v;
+          end
 
           state <= STATE_FETCH_OP_0;
         end
