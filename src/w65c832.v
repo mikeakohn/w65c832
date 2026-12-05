@@ -520,6 +520,14 @@ wire       dec_a_msb = size_m == SIZE_8 ? temp[7]   : size_m == SIZE_16 ? temp[1
 wire       dec_b_msb = size_m == SIZE_8 ? source[7] : size_m == SIZE_16 ? source[15] : source[31];
 wire       dec_r_msb = size_m == SIZE_8 ? result[7] : size_m == SIZE_16 ? result[15] : result[31];
 
+// LDX, LDY, CPX and CPY with a memory operand
+// read as many bytes as X is wide (65816), not M: LDY/CPY/CPX dp, abs and LDY
+// dp,X, abs,X ($A4 $AC $B4 $BC $C4 $CC $E4 $EC), LDX dp, abs, dp,Y, abs,Y
+// ($A6 $AE $B6 $BE). The immediate forms and STX/STY already used X.
+wire index_mem_op = bbb[0] && ((cc == 2'b00 && (aaa == OP_LDY ||
+                                 (!bbb[2] && (aaa == OP_CPY || aaa == OP_CPX)))) ||
+                               (cc == 2'b10 && aaa == OP_LDX));
+
 // Address of byte n of the operand at base.
 // Direct-page, stack-relative and PEI operands are in bank 0 and wrap from
 // $00FFFF to $000000 (W65C832 datasheet 3.5.10, 3.5.22); operand bytes of
@@ -1039,6 +1047,9 @@ always @(posedge clk) begin
                   end
             endcase
           endcase
+
+          // Memory operand of LDX/LDY/CPX/CPY at the X width.
+          if (index_mem_op) size_imm <= size_x;
         end
       STATE_FETCH_INDIRECT_0:
         begin
@@ -1072,7 +1083,9 @@ always @(posedge clk) begin
         end
       STATE_FETCH_INDIRECT_2:
         begin
-          if (is_emulation_8 == 0) ea[23:16] <= dbr;
+          // The data bank is DBR in every mode, emulation included
+          // (65816: PLB works there too); it used to be bank 0 in emulation.
+          ea[23:16] <= dbr;
 
           // The pointer of (dp), (dp,X), (dp),Y, [dp], [dp],Y and
           // (sr,S),Y is a direct-page or stack address, so it is read from
@@ -1126,9 +1139,15 @@ always @(posedge clk) begin
         begin
           // MODE_ZP and MODE_ABSOLUTE are the same, the difference is
           // extra_bytes.
-          if (addressing_mode == MODE_ZP &&
-              absolute_count != 1 &&
-              is_emulation_8 == 0) begin
+          // abs,X and abs,Y (MODE_ABSOLUTE_X/Y with 2 operand
+          // bytes) also address DBR:abs + index in native mode; they used
+          // bank 0. The direct-page forms (dp,X, dp,Y) get
+          // bank 0 in STATE_FETCH_INDEXED, and the long forms (3 operand
+          // bytes) replace the bank with their third byte.
+          // In emulation mode as well (was native mode only).
+          if ((addressing_mode == MODE_ZP || addressing_mode == MODE_ABSOLUTE_X ||
+               addressing_mode == MODE_ABSOLUTE_Y) &&
+              absolute_count != 1) begin
             ea[23:16] <= dbr;
           end
 
@@ -1963,8 +1982,9 @@ always @(posedge clk) begin
         end
       STATE_JMP_ABS_2:
         begin
-          // FIXME: Is "pbr" correct here?
-          mem_address <= { pbr, ea_indirect };
+          // JMP (abs) and JML [abs] read the pointer from bank 0,
+          // JMP/JSR (abs,X) from the program bank (65816).
+          mem_address <= { (bbb == 3'b011 || instruction == 8'hdc) ? 8'h00 : pbr, ea_indirect };
           mem_bus_enable <= 1;
           ea_indirect <= ea_indirect + 1;
           state <= STATE_JMP_ABS_3;
