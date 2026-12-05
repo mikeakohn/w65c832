@@ -1927,15 +1927,21 @@ always @(posedge clk) begin
         end
       STATE_MOVE_BLOCK_1:
         begin
+          // The first operand byte is the destination bank (it also
+          // becomes DBR), the second the source bank (W65C816S datasheet
+          // 3.5.9: opcode, dstbnk, srcbnk; W65C832 datasheet 3.5.24, 8.19).
+          // The assembler syntax stays "mvn src,dst". The source bank used
+          // to be read first. The 65832 form with a 32-bit index has no
+          // bank operands (above).
           case (immediate_count)
             0:
               begin
-                block_source <= mem_read;
+                dbr <= mem_read;
                 state <= STATE_MOVE_BLOCK_0;
               end
             1:
               begin
-                dbr <= mem_read;
+                block_source <= mem_read;
                 state <= STATE_MOVE_BLOCK_2;
               end
           endcase
@@ -1975,23 +1981,56 @@ always @(posedge clk) begin
           mem_bus_enable <= 0;
           mem_write_enable <= 0;
 
-          if (bbb == 3'b101) begin
-            reg_x[15:0] <= reg_x[15:0] + 1;
-            reg_y[15:0] <= reg_y[15:0] + 1;
-          end else begin
-            reg_x[15:0] <= reg_x[15:0] - 1;
-            reg_y[15:0] <= reg_y[15:0] - 1;
-          end
+          // X and Y step at their register width. 8-bit index
+          // (X = 1): X/Y[7:0] wrap $FF <-> $00 within page 0 of the bank
+          // (65816; X/Y[31:8] stay 0). 16-bit: X/Y[15:0]. 32-bit (65832
+          // 1-byte form): the full registers, so the 24-bit addresses cross
+          // 64K banks. X/Y[15:0] used to step in every case.
+          case (size_x)
+            SIZE_8:
+              if (bbb == 3'b101) begin
+                reg_x[7:0] <= reg_x[7:0] + 8'd1;
+                reg_y[7:0] <= reg_y[7:0] + 8'd1;
+              end else begin
+                reg_x[7:0] <= reg_x[7:0] - 8'd1;
+                reg_y[7:0] <= reg_y[7:0] - 8'd1;
+              end
+            SIZE_32:
+              if (bbb == 3'b101) begin
+                reg_x <= reg_x + 1;
+                reg_y <= reg_y + 1;
+              end else begin
+                reg_x <= reg_x - 1;
+                reg_y <= reg_y - 1;
+              end
+            default:
+              if (bbb == 3'b101) begin
+                reg_x[15:0] <= reg_x[15:0] + 1;
+                reg_y[15:0] <= reg_y[15:0] + 1;
+              end else begin
+                reg_x[15:0] <= reg_x[15:0] - 1;
+                reg_y[15:0] <= reg_y[15:0] - 1;
+              end
+          endcase
 
-          if (size_x == SIZE_32)
+          // The count. The 65832 1-byte form (32-bit index) with
+          // 32-bit A counts with all of A; otherwise the count is the 16-bit
+          // C (A[15:0], 65816) and A[31:16] is kept (8/16-bit A width rule).
+          // All of A used to be decremented with a 32-bit index, but the loop
+          // ended on A[15:0] = 0.
+          if (size_x == SIZE_32 && size_m == SIZE_32) begin
             reg_a <= reg_a - 1;
-          else
+            if (reg_a == 0)
+              state <= STATE_FETCH_OP_0;
+            else
+              state <= STATE_MOVE_BLOCK_2;
+          end else begin
             reg_a[15:0] <= reg_a[15:0] - 1;
-
-          if (reg_a[15:0] == 0)
-            state <= STATE_FETCH_OP_0;
-          else
-            state <= STATE_MOVE_BLOCK_2;
+            if (reg_a[15:0] == 0)
+              state <= STATE_FETCH_OP_0;
+            else
+              state <= STATE_MOVE_BLOCK_2;
+          end
         end
       STATE_TEST_BITS:
         begin
