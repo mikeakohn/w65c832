@@ -472,6 +472,7 @@ always @(posedge clk) begin
           flags[FLAG_PENDING_INTERRUPT] <= 0;
           flags[FLAG_E16] <= 1;
           flags[FLAG_E8]  <= 1;
+          flags[FLAG_N]   <= 0; // was never set (X until the first N write)
           flags[FLAG_V]   <= 0;
           flags[FLAG_M]   <= 1;
           flags[FLAG_X]   <= 1;
@@ -853,8 +854,9 @@ always @(posedge clk) begin
                         begin
                           reg_a[7:0]  <= reg_a[15:8];
                           reg_a[15:8] <= reg_a[7:0];
-                          flags[FLAG_Z] <= reg_a[7:0] == 0;
-                          flags[FLAG_N] <= reg_a[7];
+                          // N/Z from the new low byte (old B), not the old A.
+                          flags[FLAG_Z] <= reg_a[15:8] == 0;
+                          flags[FLAG_N] <= reg_a[15];
                           state <= STATE_FETCH_OP_0;
                         end
                     endcase
@@ -1098,8 +1100,12 @@ always @(posedge clk) begin
 
             wb <= 0;
             affects_n <= 0;
-            flags[FLAG_N] <= source[7];
-            flags[FLAG_V] <= source[6];
+            // N, V = top two bits of the operand for 16/32-bit M.
+            case (size_m)
+              SIZE_8:  begin flags[FLAG_N] <= source[7];  flags[FLAG_V] <= source[6];  end
+              SIZE_16: begin flags[FLAG_N] <= source[15]; flags[FLAG_V] <= source[14]; end
+              default: begin flags[FLAG_N] <= source[31]; flags[FLAG_V] <= source[30]; end
+            endcase
           end else if (aaa == OP_CPY || aaa == OP_LDY || aaa == OP_STY) begin
             case (size_x)
               SIZE_8:  temp <= { 24'b0, reg_y[7:0]  };
@@ -1135,8 +1141,8 @@ always @(posedge clk) begin
             //OP_JMP_IND: result <= temp ^ source;
             OP_STY: result <= temp;
             OP_LDY: result <= source;
-            OP_CPY: begin result <= temp - source; wb <= 0; affects_c <= 1; end
-            OP_CPX: begin result <= temp - source; wb <= 0; affects_c <= 1; end
+            OP_CPY: begin result <= temp - source; wb <= 0; affects_c <= 1; is_sub <= 1; end // is_sub
+            OP_CPX: begin result <= temp - source; wb <= 0; affects_c <= 1; is_sub <= 1; end // is_sub
           endcase
 
           if (aaa == OP_STY) begin
@@ -1171,8 +1177,8 @@ always @(posedge clk) begin
             OP_STA:
               if (bbb == 3'b010) begin
                 // OP_BIT_IMM: bit #imm
-                flags[FLAG_N] <= source[7];
-                flags[FLAG_V] <= source[6];
+                // BIT #imm changes only Z (65C02/65816); it used to also
+                // copy bits 7/6 into N/V.
                 affects_n <= 0;
                 wb <= 0;
                 result <= temp & source;
@@ -1274,7 +1280,7 @@ always @(posedge clk) begin
             SIZE_8:
               begin
                 if (wb == 1) reg_a[7:0] <= result[7:0];
-                if (affects_c) flags[FLAG_C] <= result[8];
+                if (affects_c) flags[FLAG_C] <= result[8] ^ is_sub; // 6502 carry (C = no borrow) after CMP/SBC
                 flags[FLAG_Z] <= result[7:0] == 0;
                 if (affects_n) flags[FLAG_N] <= result[7];
                 if (affects_v) flags[FLAG_V] <= temp[7] == (source[7] ^ is_sub) && result[7] != temp[7];
@@ -1282,7 +1288,7 @@ always @(posedge clk) begin
             SIZE_16:
               begin
                 if (wb == 1) reg_a[15:0] <= result[15:0];
-                if (affects_c) flags[FLAG_C] <= result[16];
+                if (affects_c) flags[FLAG_C] <= result[16] ^ is_sub; // 6502 carry (C = no borrow) after CMP/SBC
                 flags[FLAG_Z] <= result[15:0] == 0;
                 if (affects_n) flags[FLAG_N] <= result[15];
                 if (affects_v) flags[FLAG_V] <= temp[15] == (source[15] ^ is_sub) && result[15] != temp[15];
@@ -1290,7 +1296,7 @@ always @(posedge clk) begin
             SIZE_32:
               begin
                 if (wb == 1) reg_a[31:0] <= result[31:0];
-                if (affects_c) flags[FLAG_C] <= result[32];
+                if (affects_c) flags[FLAG_C] <= result[32] ^ is_sub; // 6502 carry (C = no borrow) after CMP/SBC
                 flags[FLAG_Z] <= result[31:0] == 0;
                 if (affects_n) flags[FLAG_N] <= result[31];
                 if (affects_v) flags[FLAG_V] <= temp[31] == (source[31] ^ is_sub) && result[31] != temp[31];
@@ -1305,18 +1311,21 @@ always @(posedge clk) begin
             SIZE_8:
               begin
                 if (wb == 1) reg_x[7:0] <= result[7:0];
+                if (affects_c) flags[FLAG_C] <= result[8] ^ is_sub; // CPX/CPY set C
                 flags[FLAG_Z] <= result[7:0] == 0;
                 flags[FLAG_N] <= result[7];
               end
             SIZE_16:
               begin
                 if (wb == 1) reg_x[15:0] <= result[15:0];
+                if (affects_c) flags[FLAG_C] <= result[16] ^ is_sub; // CPX/CPY set C
                 flags[FLAG_Z] <= result[15:0] == 0;
                 flags[FLAG_N] <= result[15];
               end
             SIZE_32:
               begin
                 if (wb == 1) reg_x[31:0] <= result[31:0];
+                if (affects_c) flags[FLAG_C] <= result[32] ^ is_sub; // CPX/CPY set C
                 flags[FLAG_Z] <= result[31:0] == 0;
                 flags[FLAG_N] <= result[31];
               end
@@ -1330,18 +1339,21 @@ always @(posedge clk) begin
             SIZE_8:
               begin
                 if (wb == 1) reg_y[7:0] <= result[7:0];
+                if (affects_c) flags[FLAG_C] <= result[8] ^ is_sub; // CPX/CPY set C
                 flags[FLAG_Z] <= result[7:0] == 0;
                 flags[FLAG_N] <= result[7];
               end
             SIZE_16:
               begin
                 if (wb == 1) reg_y[15:0] <= result[15:0];
+                if (affects_c) flags[FLAG_C] <= result[16] ^ is_sub; // CPX/CPY set C
                 flags[FLAG_Z] <= result[15:0] == 0;
                 flags[FLAG_N] <= result[15];
               end
             SIZE_32:
               begin
                 if (wb == 1) reg_y[31:0] <= result[31:0];
+                if (affects_c) flags[FLAG_C] <= result[32] ^ is_sub; // CPX/CPY set C
                 flags[FLAG_Z] <= result[31:0] == 0;
                 flags[FLAG_N] <= result[31];
               end
@@ -1354,21 +1366,21 @@ always @(posedge clk) begin
           case (size_m)
             SIZE_8:
               begin
-                if (affects_c) flags[FLAG_C] <= result[8];
+                if (affects_c) flags[FLAG_C] <= result[8] ^ is_sub; // 6502 carry (C = no borrow) after CMP/SBC
                 flags[FLAG_Z] <= result[7:0] == 0;
                 flags[FLAG_N] <= result[7];
                 if (affects_v) flags[FLAG_V] <= temp[7] == (source[7] ^ is_sub) && result[7] != temp[7];
               end
             SIZE_16:
               begin
-                if (affects_c) flags[FLAG_C] <= result[16];
+                if (affects_c) flags[FLAG_C] <= result[16] ^ is_sub; // 6502 carry (C = no borrow) after CMP/SBC
                 flags[FLAG_Z] <= result[15:0] == 0;
                 flags[FLAG_N] <= result[15];
                 if (affects_v) flags[FLAG_V] <= temp[15] == (source[15] ^ is_sub) && result[15] != temp[15];
               end
             SIZE_32:
               begin
-                if (affects_c) flags[FLAG_C] <= result[32];
+                if (affects_c) flags[FLAG_C] <= result[32] ^ is_sub; // 6502 carry (C = no borrow) after CMP/SBC
                 flags[FLAG_Z] <= result[31:0] == 0;
                 flags[FLAG_N] <= result[31];
                 if (affects_v) flags[FLAG_V] <= temp[31] == (source[31] ^ is_sub) && result[31] != temp[31];
@@ -1711,7 +1723,7 @@ always @(posedge clk) begin
           case (size_m)
             SIZE_8:
               begin
-                flags[FLAG_Z] <= source[7:0]  & reg_a[7:0]  == 0;
+                flags[FLAG_Z] <= (source[7:0] & reg_a[7:0]) == 0; // parenthesised (== binds tighter than &)
 
                 if (bbb[2] == 0)
                   result[7:0] <= source[7:0] |  reg_a[7:0];
@@ -1720,7 +1732,7 @@ always @(posedge clk) begin
               end
             SIZE_16:
               begin
-                flags[FLAG_Z] <= source[15:0] & reg_a[15:0] == 0;
+                flags[FLAG_Z] <= (source[15:0] & reg_a[15:0]) == 0; // parenthesised (== binds tighter than &)
 
                 if (bbb[2] == 0)
                   result[15:0] <= source[15:0] |  reg_a[15:0];
@@ -1729,7 +1741,7 @@ always @(posedge clk) begin
               end
             SIZE_32:
               begin
-                flags[FLAG_Z] <= source[31:0] & reg_a[31:0] == 0;
+                flags[FLAG_Z] <= (source[31:0] & reg_a[31:0]) == 0; // parenthesised (== binds tighter than &)
 
                 if (bbb[2] == 0)
                   result[31:0] <= source[31:0] |  reg_a[31:0];
