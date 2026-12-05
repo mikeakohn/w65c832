@@ -119,6 +119,9 @@ reg [7:0]  bank = 0;
 reg [15:0] pc = 0;
 reg [23:0] ea = 0;
 reg [15:0] ea_indirect;
+// 1 while ea is a direct-page, stack or program-bank address, whose
+// multi-byte operands wrap inside the bank; 0 for a data-bank address (see ea_byte).
+reg ea_wrap = 1;
 
 wire [1:0] cc;
 wire [2:0] bbb;
@@ -517,6 +520,21 @@ wire       dec_a_msb = size_m == SIZE_8 ? temp[7]   : size_m == SIZE_16 ? temp[1
 wire       dec_b_msb = size_m == SIZE_8 ? source[7] : size_m == SIZE_16 ? source[15] : source[31];
 wire       dec_r_msb = size_m == SIZE_8 ? result[7] : size_m == SIZE_16 ? result[15] : result[31];
 
+// Address of byte n of the operand at base.
+// Direct-page, stack-relative and PEI operands are in bank 0 and wrap from
+// $00FFFF to $000000 (W65C832 datasheet 3.5.10, 3.5.22); operand bytes of
+// an instruction wrap inside the program bank (W65C832 datasheet 3.4):
+// wrap = 1. Data-bank operands (abs, long, indexed and indirect results)
+// carry into the next bank: wrap = 0. (The address used to be a 24-bit
+// increment in every case.)
+function [23:0] ea_byte(input [23:0] base, input [2:0] n, input wrap);
+  reg [16:0] lo;
+  begin
+    lo = { 1'b0, base[15:0] } + { 14'd0, n };
+    ea_byte = { base[23:16] + { 7'd0, lo[16] & ~wrap }, lo[15:0] };
+  end
+endfunction
+
 // This block is the main CPU instruction execute state machine.
 always @(posedge clk) begin
   if (!button_reset)
@@ -584,6 +602,7 @@ always @(posedge clk) begin
           wb_count <= 0;
           ea <= 0;
           ea_indirect <= 0;
+          ea_wrap <= 1; // PBR:PC operands, D, S, PEI; cleared for data-bank modes
           size_imm <= size_m;
           is_sub <= 0;
           dec_op <= 0;
@@ -1023,6 +1042,7 @@ always @(posedge clk) begin
         end
       STATE_FETCH_INDIRECT_0:
         begin
+          ea_wrap <= 0; // the data of every indirect mode is a data-bank address
           mem_address <= { pbr, pc };
           mem_bus_enable <= 1;
           pc <= pc + 1;
@@ -1032,13 +1052,18 @@ always @(posedge clk) begin
         begin
           mem_bus_enable <= 0;
 
-          if (addressing_mode == MODE_INDIRECT_X)
-            case (size_x)
-              SIZE_8:  ea_indirect <= mem_read + dr + reg_x[7:0];
-              SIZE_16: ea_indirect <= mem_read + dr + reg_x[15:0];
-              SIZE_32: ea_indirect <= mem_read + dr + reg_x[31:0];
-            endcase
-          if (addressing_mode == MODE_INDIRECT_S_Y)
+          // (dp,X) adds X. The X term used to be overridden by
+          // the "else" below, so (dp,X) behaved as (dp). In emulation mode
+          // with DL = 0, dp + X wraps within the direct page (6502 zp wrap).
+          if (addressing_mode == MODE_INDIRECT_X) begin
+            if (is_emulation_8 && dr[7:0] == 0)
+              ea_indirect <= { dr[15:8], mem_read + reg_x[7:0] };
+            else
+              case (size_x)
+                SIZE_8:  ea_indirect <= mem_read + dr + reg_x[7:0];
+                default: ea_indirect <= mem_read + dr + reg_x[15:0];
+              endcase
+          end else if (addressing_mode == MODE_INDIRECT_S_Y)
             ea_indirect <= mem_read + sp;
           else
             ea_indirect[15:0] <= mem_read + dr;
@@ -1049,9 +1074,20 @@ always @(posedge clk) begin
         begin
           if (is_emulation_8 == 0) ea[23:16] <= dbr;
 
-          // FIXME: Is this correct?
-          mem_address <= { dbr, ea_indirect };
-          ea_indirect <= ea_indirect + 1;
+          // The pointer of (dp), (dp,X), (dp),Y, [dp], [dp],Y and
+          // (sr,S),Y is a direct-page or stack address, so it is read from
+          // bank 0 (65816, like the direct page); the data bank (DBR, or the
+          // third pointer byte for [dp]) only applies to the data. The
+          // pointer used to be read from {DBR, ea_indirect}.
+          mem_address <= { 8'h00, ea_indirect };
+          // in emulation mode with DL = 0 the 16-bit pointer of (dp),
+          // (dp,X) and (dp),Y wraps within the direct page (6502: ($FF),Y
+          // takes its high byte from $00).
+          if (is_emulation_8 && dr[7:0] == 0 && indirect_total == 1 &&
+              addressing_mode != MODE_INDIRECT_S_Y)
+            ea_indirect <= { ea_indirect[15:8], ea_indirect[7:0] + 8'd1 };
+          else
+            ea_indirect <= ea_indirect + 1;
           mem_bus_enable <= 1;
           state <= STATE_FETCH_INDIRECT_3;
         end
@@ -1106,6 +1142,9 @@ always @(posedge clk) begin
       STATE_FETCH_ABSOLUTE_1:
         begin
           mem_bus_enable <= 0;
+          // One operand byte = dp, dp,X, dp,Y or sr,S (bank 0, wraps);
+          // two or three = abs, abs,X, abs,Y, long, long,X (carry).
+          ea_wrap <= extra_bytes == 1;
 
           case (absolute_count)
             1: ea[7:0]   <= mem_read;
@@ -1129,16 +1168,33 @@ always @(posedge clk) begin
         end
       STATE_FETCH_DIRECT_PAGE:
         begin
-          if (! is_emulation_8) ea <= ea + dr;
+          // direct page is D + offset in bank 0, in every mode
+          // (D used to be ignored in emulation mode, bank = DBR in native mode).
+          ea <= { 8'h00, dr + { 8'h00, ea[7:0] } };
           state <= STATE_FETCH_IMMEDIATE_0;
         end
       STATE_FETCH_STACK_INDEXED:
         begin
-          ea <= ea + sp;
+          // S + sr is a 16-bit sum in bank 0 (W65C832 datasheet 3.5.22);
+          // the 24-bit ea + sp carried into bank 1.
+          ea <= { 8'h00, sp + { 8'h00, ea[7:0] } };
           state <= STATE_FETCH_IMMEDIATE_0;
         end
       STATE_FETCH_INDEXED:
         begin
+          if (extra_bytes == 1) begin
+            // dp,X / dp,Y: D + offset + index in bank 0. In emulation
+            // mode with DL = 0 the index wraps within the direct page, as
+            // zp,X/zp,Y wrap in zero page on the 6502. (D was not added and
+            // the index did not wrap.)
+            if (is_emulation_8 && dr[7:0] == 0)
+              ea <= { 8'h00, dr[15:8], ea[7:0] + offset[7:0] };
+            else
+              case (size_x)
+                SIZE_8:  ea <= { 8'h00, dr + { 8'h00, ea[7:0] } + { 8'h00, offset[7:0] } };
+                default: ea <= { 8'h00, dr + { 8'h00, ea[7:0] } + offset[15:0] };
+              endcase
+          end else
           case (size_x)
             SIZE_8:  ea <= ea + offset[7:0];
             SIZE_16: ea <= ea + offset[15:0];
@@ -1149,7 +1205,7 @@ always @(posedge clk) begin
         end
       STATE_FETCH_IMMEDIATE_0:
         begin
-          mem_address <= ea + immediate_count;
+          mem_address <= ea_byte(ea, immediate_count, ea_wrap); // was ea + immediate_count
           mem_bus_enable <= 1;
           immediate_count <= immediate_count + 1;
           state <= STATE_FETCH_IMMEDIATE_1;
@@ -1509,7 +1565,7 @@ always @(posedge clk) begin
         begin
           mem_bus_enable <= 1;
           mem_write_enable <= 1;
-          mem_address <= ea + wb_count;
+          mem_address <= ea_byte(ea, wb_count, ea_wrap); // was ea + wb_count
 
           case (wb_count)
             0: mem_write <= result[7:0];
@@ -1727,7 +1783,7 @@ always @(posedge clk) begin
         end
       STATE_CALC_PEI_1:
         begin
-          ea <= mem_read;
+          ea <= { 8'h00, dr + { 8'h00, mem_read } }; // PEI reads (D + dp); D used to be ignored
           mem_bus_enable <= 0;
           state <= STATE_FETCH_IMMEDIATE_0;
         end
