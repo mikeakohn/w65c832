@@ -20,7 +20,7 @@ bits of X to A clearing the top bits of A. Most other instructions
 will leave the upper bits of the registers alone.
 
 There's also
-* SP  (16 bit stack pointer)
+* SP  (16 bit stack pointer; stays in 0x0100-0x01ff in W65C02 emulation)
 * PC  (16 bit program counter)
 * DR  (16 bit Direct Register to extend the zero page)
 * DRB (8 bit Data Bank Register to extend data moves to 24 bit)
@@ -38,7 +38,8 @@ P = { N, V, M, X, D, I, Z, C }
 * D decimal
 * I interrupt disable
 * Z zero     (set if ALU result is 0)
-* C carry    (set if ALU result requires bit 8)
+* C carry    (set if ALU result requires bit 8; after SBC, CMP, CPX and CPY
+             it is set when there is no borrow, as on the 6502)
 
 Outside of the status register there is an E8 flag (added for 65C816)
 and a new E16 flag (added for 65C832).
@@ -46,13 +47,18 @@ and a new E16 flag (added for 65C832).
 Overflow is set if adding two positives comes out negative or adding
 two negatives comes out positive.
 
-Decimal mode is not currently supported.
+When D is set, ADC and SBC use BCD arithmetic (as on the 6502, 65C02 and
+65C816). The core adjusts one BCD digit per clock, so a decimal ADC or SBC
+takes 2, 4 or 8 extra cycles for an 8, 16 or 32 bit operand. The 32 bit (8
+digit) form follows the same rules; the W65C832 data sheet does not define
+it.
 
 Register / Memory Fetch Sizes
 =============================
 
 M flag sets the size of A and memory fetches.
-X flag sets the size of X and Y.
+X flag sets the size of X and Y, and of the memory operand of LDX, LDY,
+CPX and CPY.
 
 E16 and E8 change the emulation mode. At startup, all 4 flags are 1.
 
@@ -92,32 +98,38 @@ Zero Page / Direct Page
 
     Format: OPCODE, zp_address
 
-    8 bit mode:     ea = zp_address
-    32/16 bit mode: ea = zp_address + dr
+    ea = { 0x00, dr + zp_address }        (all modes)
+    ea = { 0x00, dr + zp_address + X }    (zp, X; zp, Y the same with Y)
+
+Direct page operands are always in bank 0, and an operand of more than one
+byte wraps from 0x00ffff to 0x000000. In W65C02 emulation with the low byte
+of dr equal to 0, zp, X and zp, Y wrap inside the page (as on a 6502).
+
+Stack relative (sr, s) works the same way: ea = { 0x00, sp + offset }.
 
 Absolute
 --------
 
     Format: OPCODE, address_low, address_high
 
-    8 bit mode:     ea = { address_high, address_low }
-    32/16 bit mode: ea = { pbr, address_high, address_low }
+    ea = { dbr, address_high, address_low }   (all modes)
 
 Absolute, X
 -----------
 
     Format: OPCODE, address_low, address_high
 
-    8 bit mode:     ea = { address_high, address_low } + X[7:0]
-    32/16 bit mode: ea = { pbr, address_high, address_low } + X[7:0]
-    32/16 bit mode: ea = { pbr, address_high, address_low } + X[15:0]
-    32/16 bit mode: ea = { pbr, address_high, address_low } + X[31:0]
+    ea = { dbr, address_high, address_low } + X[7:0]
+    ea = { dbr, address_high, address_low } + X[15:0]
+    ea = { dbr, address_high, address_low } + X[31:0]
 
-In 8 bit mode, X and Y will add only 8 bit to the absolute 16 bit address.
-In 32/16 mode, X and Y is added to the absolute 24 bit address calculated
-by the program bank register (pbr) along with the 2 bytes from the opcode.
-The size of X and Y (8 bits, 16 bits, 32 bits) depends on the current mode
-of the CPU based on flag_x and flag_e16.
+X (and Y for Absolute, Y) is added to the 24 bit address made of the data
+bank register (dbr) and the 2 bytes from the opcode; the sum can carry into
+the next bank. The size of X and Y (8 bits, 16 bits, 32 bits) depends on the
+current mode of the CPU based on flag_x and flag_e16.
+
+The operand bytes of an instruction (immediate values, addresses) are read
+from the program bank and wrap inside it.
 
 Indirect
 --------
@@ -125,8 +137,12 @@ Indirect
     lda (zp + dr, X)
     lda (zp + dr), Y
 
-    ea = [ zp + dr + X ]
-    ea = [ zp + dr ] + Y
+    ea = { dbr, [ zp + dr + X ] }
+    ea = { dbr, [ zp + dr ] } + Y
+
+The pointer is always read from bank 0; only the data it points to uses dbr.
+In W65C02 emulation with the low byte of dr equal to 0, a pointer at 0xff
+takes its high byte from 0x00 (as on a 6502).
 
 Instructions
 ============
@@ -182,7 +198,7 @@ Branches have the format xxy 100 00
 
 Other Instructions
 
-    brk 0x00 - 000 000 00  Break (Halt)
+    brk 0x00 - 000 000 00  Break (software interrupt, see Vectors)
     jsr 0x20 - 001 000 00  Jump Subroutine
     rti 0x40 - 010 000 00  Return From Interrupt
     rts 0x60 - 011 000 00  Return From Subroutine
@@ -299,9 +315,9 @@ Other Instructions
 
 Other 65C816 Instructions
 
-    cop 0x02 - 000 000 10  Coprocessor Instruction (goes into error state)
+    cop 0x02 - 000 000 10  Coprocessor Instruction (software interrupt, see Vectors)
     jsl 0x22 - 001 000 10  Jump Subroutine Long
-    wdm 0x42 - 010 000 10  Reserved
+    wdm 0x42 - 010 000 10  Reserved (2 byte no-op)
     per 0x62 - 011 000 10  Push Effective Program Counter Relative Address
     brl 0x82 - 100 000 10  Branch Always Long
                101
@@ -367,6 +383,10 @@ The mvn/mvp instructions originally had the syntax:
 
 When the instruction finishes, {dst bits [23:16]} moves into dbr.
 
+The object code is in WDC order: opcode, dst bank, src bank (so
+"mvn 0x01, 0x02" is 54 02 01). Code assembled by a naken_asm that emits the
+source bank first has to be rebuilt with one that emits the WDC order.
+
     mvn causes X/Y to increment on every byte copied.
     mvp causes X/Y to decrement on every byte copied.
     Index X is src.
@@ -379,6 +399,9 @@ In 16 bit mode X, Y, and A are 16 bit. The dbr is used to
 access banks over 16 bit (24 bit address). After the operation
 completes, the dbr is updated to be the destination bank.
 
+With 8 bit X/Y, X and Y wrap from 0xff to 0x00 (and back for mvp)
+inside page 0 of their banks.
+
 In 8 bit M mode the full 16 bit A register is used as the count.
 The upper 8 bits of X and Y are cleared before the operation starts.
 The dbr register is still used to select a bank and is modified
@@ -387,7 +410,9 @@ after the operation completes.
 In 32 bit mode the mvn and mvp instructions don't have operands and
 Index X (src) and Index Y (dst) are simply used to point to addresses
 without modification of a dbr register. The dbr register is not updated.
-The full A register is used for the count.
+All 32 bits of X and Y step. The full A register is used for the count
+when A is 32 bit; with an 8 or 16 bit A the count is the 16 bit C (A[15:0])
+and A[31:16] is kept.
 
 Examples:
 
@@ -396,6 +421,23 @@ Examples:
 
 If the CPU is in 32 bit X/Y mode and operands are given to the instruction,
 the CPU will interperet the operands as instructions and probably crash.
+
+Vectors
+-------
+
+BRK and COP are software interrupts. They push PC + 2 and P (and, outside
+W65C02 emulation, PBR first), set I, clear D and PBR, and jump through a
+vector in bank 0 that depends on the mode (W65C832 data sheet Table 6-2):
+
+    Mode                  COP      BRK
+    W65C02 Emulation      0xfff4   0xfffe   (P is pushed with B set)
+    W65C816 Emulation     0xffe4   0xffe6
+    W65C832 Native        0xffd4   0xffd6
+
+RTI returns from them. The core has no IRQ, NMI or ABORT inputs, so the
+other vectors of the table are not used. With the memory map below, the
+vectors are in Bank 3 (flash), so a program that uses BRK or COP has to
+put them there.
 
 Memory Map
 ----------
