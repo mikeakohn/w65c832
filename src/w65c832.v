@@ -630,6 +630,16 @@ always @(posedge clk) begin
           size_imm <= size_m;
           is_sub <= 0;
           dec_op <= 0;
+          // While X = 1 (8-bit index registers) the X and Y high
+          // bytes are 0, as on the 65816, whichever instruction set X: SEP,
+          // PLP, RTI (and XCE). This core has 32-bit index registers,
+          // so bits 31:8 are cleared, the same width rule as XCE. Done here,
+          // at the start of the next instruction, so every path is covered;
+          // nothing reads X or Y between the flag write and this state.
+          if (size_x == SIZE_8) begin
+            reg_x[31:8] <= 0;
+            reg_y[31:8] <= 0;
+          end
           affects_v <= 0;
           affects_c <= 0;
           affects_n <= 1;
@@ -678,7 +688,8 @@ always @(posedge clk) begin
               end else if (bbb == 3'b010) begin
                 if (aaa[2] == 0) begin
                   // PHP, PLP, PHA, PLA.
-                  result   <= aaa[1] == 1 ? reg_a  : flags[7:0];
+                  // PHP in emulation mode pushes bits 5 and 4 (B) as 1.
+                  result   <= aaa[1] == 1 ? reg_a  : (is_emulation_8 ? flags[7:0] | 8'h30 : flags[7:0]);
                   size_imm <= aaa[1] == 1 ? size_m : SIZE_8;
                   state    <= aaa[0] == 0 ? STATE_PUSH_0 : STATE_POP_0;
                 end else begin
@@ -1048,6 +1059,20 @@ always @(posedge clk) begin
                           if (! is_emulation_8) begin
                             flags[FLAG_V]   <= flag_e16;
                             flags[FLAG_E16] <= flag_v;
+                          end
+
+                          // When this XCE leaves the CPU in emulation
+                          // mode (new E8 = C, new E16 = V, or E16 kept when
+                          // already in emulation) apply the 65816 rules: M = X
+                          // = 1, S high byte = 0x01, X and Y high bytes = 0
+                          // (bits 31:8 in this 32-bit core). A (and B) and D
+                          // are kept. XCE used to only swap the flags.
+                          if (flag_c && (is_emulation_8 || flag_v)) begin
+                            flags[FLAG_M] <= 1;
+                            flags[FLAG_X] <= 1;
+                            sp[15:8] <= 8'h01;
+                            reg_x[31:8] <= 0;
+                            reg_y[31:8] <= 0;
                           end
                         end
                     endcase
@@ -1693,7 +1718,8 @@ always @(posedge clk) begin
       STATE_SET_FLAGS_1:
         begin
           case (aaa)
-            OP_REP: flags[7:0] <= flags[7:0] & ~mem_read;
+            // in emulation mode M and X (bits 5, 4) cannot be cleared.
+            OP_REP: flags[7:0] <= (flags[7:0] & ~mem_read) | (is_emulation_8 ? 8'h30 : 8'h00);
             OP_SEP: flags[7:0] <= flags[7:0] | mem_read;
           endcase
 
@@ -1774,7 +1800,8 @@ always @(posedge clk) begin
                   endcase
                 3'b010:
                   case (aaa)
-                    OP_PLP: flags[7:0] <= source[7:0];
+                    // in emulation mode bits 5 (M) and 4 (X/B) stay 1.
+                    OP_PLP: flags[7:0] <= is_emulation_8 ? (source[7:0] | 8'h30) : source[7:0];
                     OP_PLA:
                       case (size_m)
                         SIZE_8:  reg_a[7:0]  <= source[7:0];
@@ -1868,7 +1895,8 @@ always @(posedge clk) begin
           mem_bus_enable <= 0;
 
           case (immediate_count)
-            1: flags    <= mem_read;
+            // only P[7:0]; this used to zero-extend into E16/E8 (left emulation mode).
+            1: flags[7:0] <= is_emulation_8 ? (mem_read | 8'h30) : mem_read;
             2: pc[7:0]  <= mem_read;
             3: pc[15:8] <= mem_read;
             4: pbr[7:0] <= mem_read;
