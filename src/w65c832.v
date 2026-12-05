@@ -460,6 +460,33 @@ always @(posedge raw_clk) begin
 end
 `endif
 
+// BRK/COP entry. Skips the signature byte, pushes (PBR,) PC and P, sets
+// I, clears D (65C02/65816), PBR = 0, then PUSH_2 reads the vector at ea.
+// The vector depends on the mode (W65C832 datasheet Table 6-2):
+//   6502 emulation (E16 = E8 = 1):  vec_emu  (COP $FFF4, BRK $FFFE)
+//   65816 mode (E16 = 1, E8 = 0):   vec_816  (COP $FFE4, BRK $FFE6)
+//   65832 native (E16 = 0):         vec_832  (COP $FFD4, BRK $FFD6)
+// ABORT $FFD8, NMI $FFDA and IRQ $FFDE of the 65832 table are not used: the
+// core has no interrupt inputs.
+task begin_interrupt(input [15:0] vec_emu, input [15:0] vec_816, input [15:0] vec_832);
+  begin
+    if (is_emulation_8) begin
+      result <= { 8'h00, pc + 16'd1, flags[7:0] | 8'h30 };
+      size_imm <= 3;
+      ea <= { 8'h00, vec_emu };
+    end else begin
+      result <= { pbr, pc + 16'd1, flags[7:0] };
+      size_imm <= 4;
+      ea <= { 8'h00, flag_e16 ? vec_816 : vec_832 };
+    end
+    pc <= pc + 1;
+    flags[FLAG_I] <= 1;
+    flags[FLAG_D] <= 0;
+    pbr <= 0;
+    state <= STATE_PUSH_0;
+  end
+endtask
+
 // decimal mode ADC/SBC for 8, 16 and 32-bit operands. Digit by digit,
 // following the 65C816 (Bruce Clark, "Decimal Mode", 6502.org):
 //   ADC: s = a + b + c; if s >= 10 then digit = s + 6, carry 1.
@@ -587,7 +614,8 @@ always @(posedge clk) begin
                 state <= STATE_FETCH_ABSOLUTE_0;
               end else if (bbb == 3'b000 && aaa != OP_LDY && aaa != OP_CPY && aaa != OP_CPX) begin
                 case (aaa)
-                  OP_BRK: state <= STATE_HALTED;
+                  // BRK is a software interrupt (was STATE_HALTED forever).
+                  OP_BRK: begin_interrupt(16'hfffe, 16'hffe6, 16'hffd6);
                   OP_JSR:
                     begin
                       ea <= { pbr, pc };
@@ -662,6 +690,13 @@ always @(posedge clk) begin
                       next_state <= STATE_EXECUTE_00_0;
                       state <= STATE_FETCH_ABSOLUTE_0;
                     end
+                  // BIT dp,X (0x34) and STY dp,X (0x94) had no next
+                  // state (CPU hung in STATE_DECODE).
+                  OP_BIT, OP_STY:
+                    begin
+                      next_state <= STATE_EXECUTE_00_0;
+                      state <= STATE_FETCH_ABSOLUTE_0;
+                    end
                 endcase
               end else if (bbb == 3'b110) begin
                 // CLC, SEC, CLI, SEI, TYA, CLV, CLD, SED.
@@ -693,6 +728,14 @@ always @(posedge clk) begin
                   size_imm <= size_m;
                   next_state <= STATE_STZ;
                   state <= STATE_FETCH_ABSOLUTE_0;
+                end else if (aaa == OP_BIT || aaa == OP_LDY) begin
+                  // BIT abs,X (0x3C) and LDY abs,X (0xBC) had no next
+                  // state (CPU hung in STATE_DECODE).
+                  next_state <= STATE_EXECUTE_00_0;
+                  state <= STATE_FETCH_ABSOLUTE_0;
+                end else if (aaa == 3'b110) begin
+                  // JML [abs] (0xDC) had no next state (hung).
+                  state <= STATE_JMP_ABS_0;
                 end
               end else begin
                 if (aaa == OP_JMP && bbb == 3'b011) begin
@@ -760,7 +803,8 @@ always @(posedge clk) begin
                   // stx 0x100  8e  100 011 10
                   // ldx #5     a2  101 000 10
                   case (aaa)
-                    OP_COP: state <= STATE_ERROR;
+                    // COP is a software interrupt (was STATE_ERROR).
+                    OP_COP: begin_interrupt(16'hfff4, 16'hffe4, 16'hffd4);
                     OP_JSL:
                       begin
                         ea <= { pbr, pc };
@@ -769,7 +813,8 @@ always @(posedge clk) begin
                         next_state <= STATE_JUMP_LONG;
                         state <= STATE_FETCH_IMMEDIATE_0;
                       end
-                    OP_WDM: state <= STATE_ERROR;
+                    // WDM is a 2-byte NOP (was STATE_ERROR).
+                    OP_WDM: begin pc <= pc + 1; state <= STATE_FETCH_OP_0; end
                     OP_PER:
                       begin
                         ea <= { pbr, pc };
@@ -832,7 +877,10 @@ always @(posedge clk) begin
                     next_state <= STATE_STZ;
                     state <= STATE_FETCH_ABSOLUTE_0;
                   end else begin
-                    state <= STATE_ERROR;
+                    // ASL/ROL/LSR/ROR/DEC/INC abs,X and LDX abs,Y
+                    // (0x1E/3E/5E/7E/DE/FE/BE; was STATE_ERROR).
+                    next_state <= STATE_EXECUTE_10_0;
+                    state <= STATE_FETCH_ABSOLUTE_0;
                   end
                 end else if (bbb == 3'b100) begin
                   // bbb == Indirect addressing mode (dp).
@@ -857,6 +905,7 @@ always @(posedge clk) begin
                       end
                     MODE_ABSOLUTE:   state <= STATE_FETCH_ABSOLUTE_0;
                     MODE_ABSOLUTE_X: state <= STATE_FETCH_ABSOLUTE_0;
+                    MODE_ABSOLUTE_Y: state <= STATE_FETCH_ABSOLUTE_0; // STX/LDX dp,Y
                     MODE_A:
                       begin
                         source <= reg_a;
@@ -935,7 +984,9 @@ always @(posedge clk) begin
                         end
                     endcase
 
-                    if (aaa == OP_TDC || aaa == OP_TSC)
+                    if (aaa == OP_STP)
+                      state <= STATE_HALTED; // was overridden by FETCH_OP_0 below (STP was a NOP)
+                    else if (aaa == OP_TDC || aaa == OP_TSC)
                       state <= STATE_WRITEBACK_A;
                     else if (aaa == OP_TYX)
                       state <= STATE_WRITEBACK_X;
@@ -1562,9 +1613,16 @@ always @(posedge clk) begin
           mem_bus_enable <= 0;
           mem_write_enable <= 0;
 
-          if (push_count == 0)
-            state <= STATE_FETCH_OP_0;
-          else
+          if (push_count == 0) begin
+            if (instruction == 8'h00 || instruction == 8'h02) begin
+              // BRK/COP: read the vector (ea) into PC, PBR = 0.
+              source <= 0;
+              size_imm <= 2;
+              next_state <= STATE_JUMP_LONG;
+              state <= STATE_FETCH_IMMEDIATE_0;
+            end else
+              state <= STATE_FETCH_OP_0;
+          end else
             state <= STATE_PUSH_1;
         end
       STATE_POP_0:
@@ -1830,7 +1888,7 @@ always @(posedge clk) begin
             ea_indirect[7:0] <= mem_read;
             state <= STATE_JMP_ABS_0;
           end else begin
-            if (bbb == 3'b011) begin
+            if (bbb == 3'b011 || instruction == 8'hdc) begin // JML [abs] not indexed
               ea_indirect[15:8] <= mem_read;
               state <= STATE_JMP_ABS_2;
             end else begin
@@ -1860,6 +1918,14 @@ always @(posedge clk) begin
           if (immediate_count == 0) begin
             source[7:0] <= mem_read;
             state <= STATE_JMP_ABS_2;
+          end else if (instruction == 8'hdc && immediate_count == 1) begin
+            // JML [abs]: third pointer byte is the new PBR.
+            source[15:8] <= mem_read;
+            state <= STATE_JMP_ABS_2;
+          end else if (instruction == 8'hdc) begin
+            pbr <= mem_read;
+            pc <= source[15:0];
+            state <= STATE_FETCH_OP_0;
           end else begin
             pc <= { mem_read, source[7:0] };
 
