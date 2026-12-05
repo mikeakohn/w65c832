@@ -119,6 +119,9 @@ reg [7:0]  bank = 0;
 reg [15:0] pc = 0;
 reg [23:0] ea = 0;
 reg [15:0] ea_indirect;
+// 1 while ea is a direct-page, stack or program-bank address, whose
+// multi-byte operands wrap inside the bank; 0 for a data-bank address (see ea_byte).
+reg ea_wrap = 1;
 
 wire [1:0] cc;
 wire [2:0] bbb;
@@ -189,6 +192,11 @@ wire flag_d;
 wire flag_i;
 wire flag_z;
 wire flag_c;
+
+// in emulation mode the stack stays in page 1 (S = 01xx), as on the
+// 6502/65C02/65816 (S used to run from 0x0100 down to 0x00ff).
+wire [15:0] sp_dec = is_emulation_8 ? { 8'h01, sp[7:0] - 8'd1 } : sp - 16'd1;
+wire [15:0] sp_inc = is_emulation_8 ? { 8'h01, sp[7:0] + 8'd1 } : sp + 16'd1;
 
 assign flag_pending_interrupt = flags[FLAG_PENDING_INTERRUPT];
 assign flag_e16 = flags[FLAG_E16];
@@ -281,6 +289,7 @@ parameter STATE_JMP_ABS_0         = 53;
 parameter STATE_JMP_ABS_1         = 54;
 parameter STATE_JMP_ABS_2         = 55;
 parameter STATE_JMP_ABS_3         = 56;
+parameter STATE_DECIMAL           = 57; // decimal ADC/SBC, one BCD digit per step
 
 parameter STATE_ERROR             = 62;
 parameter STATE_HALTED            = 63;
@@ -459,6 +468,97 @@ always @(posedge raw_clk) begin
 end
 `endif
 
+// N and Z from a value of the given size (used by the pull instructions).
+task set_nz(input [31:0] v, input [2:0] size);
+  begin
+    case (size)
+      SIZE_8:  begin flags[FLAG_Z] <= v[7:0]  == 0; flags[FLAG_N] <= v[7];  end
+      SIZE_16: begin flags[FLAG_Z] <= v[15:0] == 0; flags[FLAG_N] <= v[15]; end
+      default: begin flags[FLAG_Z] <= v[31:0] == 0; flags[FLAG_N] <= v[31]; end
+    endcase
+  end
+endtask
+
+// BRK/COP entry. Skips the signature byte, pushes (PBR,) PC and P, sets
+// I, clears D (65C02/65816), PBR = 0, then PUSH_2 reads the vector at ea.
+// The vector depends on the mode (W65C832 datasheet Table 6-2):
+//   6502 emulation (E16 = E8 = 1):  vec_emu  (COP $FFF4, BRK $FFFE)
+//   65816 mode (E16 = 1, E8 = 0):   vec_816  (COP $FFE4, BRK $FFE6)
+//   65832 native (E16 = 0):         vec_832  (COP $FFD4, BRK $FFD6)
+// ABORT $FFD8, NMI $FFDA and IRQ $FFDE of the 65832 table are not used: the
+// core has no interrupt inputs.
+task begin_interrupt(input [15:0] vec_emu, input [15:0] vec_816, input [15:0] vec_832);
+  begin
+    if (is_emulation_8) begin
+      result <= { 8'h00, pc + 16'd1, flags[7:0] | 8'h30 };
+      size_imm <= 3;
+      ea <= { 8'h00, vec_emu };
+    end else begin
+      result <= { pbr, pc + 16'd1, flags[7:0] };
+      size_imm <= 4;
+      ea <= { 8'h00, flag_e16 ? vec_816 : vec_832 };
+    end
+    pc <= pc + 1;
+    flags[FLAG_I] <= 1;
+    flags[FLAG_D] <= 0;
+    pbr <= 0;
+    state <= STATE_PUSH_0;
+  end
+endtask
+
+// decimal mode ADC/SBC for 8, 16 and 32-bit operands. Digit by digit,
+// following the 65C816 (Bruce Clark, "Decimal Mode", 6502.org):
+//   ADC: s = a + b + c; if s >= 10 then digit = s + 6, carry 1.
+//        V from the signed sum before the top digit is adjusted (his Seq. 2).
+//   SBC: s = a - b - borrow; if s < 0 then digit = s - 6, borrow 1 (Seq. 3).
+//        C and V are those of the binary subtraction.
+// N and Z come from the value (65C02/65816).
+// STATE_EXECUTE_01_1 computes the binary result as usual; with D = 1 the
+// core then runs STATE_DECIMAL once per BCD digit (2, 4 or 8 steps, low digit
+// first) and goes on to WRITEBACK_A, where dec_c/dec_v replace C and V. (All
+// digits in one combinational function made an 8-digit carry chain that
+// limited the clock to about 17 MHz on a Gowin GW1NR-9.)
+reg dec_op;     // this instruction is a decimal ADC/SBC
+reg dec_c;      // decimal C (6502 meaning: 1 = carry / no borrow)
+reg dec_v;      // decimal V
+reg dec_cy;     // digit carry (ADC) or borrow (SBC) into digit dec_i
+reg [2:0] dec_i;
+wire       dec_sub = (aaa == OP_SBC);
+wire [3:0] dec_a_d = temp[{ dec_i, 2'b00 } +: 4];
+wire [3:0] dec_b_d = source[{ dec_i, 2'b00 } +: 4];
+wire [5:0] dec_t = dec_sub ? { 2'b00, dec_a_d } - { 2'b00, dec_b_d } - { 5'd0, dec_cy }
+                           : { 2'b00, dec_a_d } + { 2'b00, dec_b_d } + { 5'd0, dec_cy };
+wire       dec_adj = dec_sub ? dec_t[5] : (dec_t >= 6'd10);
+wire [3:0] dec_r_d = dec_sub ? (dec_adj ? dec_t[3:0] - 4'd6 : dec_t[3:0])
+                             : (dec_adj ? dec_t[3:0] + 4'd6 : dec_t[3:0]);
+wire       dec_last = { 1'b0, dec_i } == { size_m, 1'b0 } - 4'd1;
+wire       dec_a_msb = size_m == SIZE_8 ? temp[7]   : size_m == SIZE_16 ? temp[15]   : temp[31];
+wire       dec_b_msb = size_m == SIZE_8 ? source[7] : size_m == SIZE_16 ? source[15] : source[31];
+wire       dec_r_msb = size_m == SIZE_8 ? result[7] : size_m == SIZE_16 ? result[15] : result[31];
+
+// LDX, LDY, CPX and CPY with a memory operand
+// read as many bytes as X is wide (65816), not M: LDY/CPY/CPX dp, abs and LDY
+// dp,X, abs,X ($A4 $AC $B4 $BC $C4 $CC $E4 $EC), LDX dp, abs, dp,Y, abs,Y
+// ($A6 $AE $B6 $BE). The immediate forms and STX/STY already used X.
+wire index_mem_op = bbb[0] && ((cc == 2'b00 && (aaa == OP_LDY ||
+                                 (!bbb[2] && (aaa == OP_CPY || aaa == OP_CPX)))) ||
+                               (cc == 2'b10 && aaa == OP_LDX));
+
+// Address of byte n of the operand at base.
+// Direct-page, stack-relative and PEI operands are in bank 0 and wrap from
+// $00FFFF to $000000 (W65C832 datasheet 3.5.10, 3.5.22); operand bytes of
+// an instruction wrap inside the program bank (W65C832 datasheet 3.4):
+// wrap = 1. Data-bank operands (abs, long, indexed and indirect results)
+// carry into the next bank: wrap = 0. (The address used to be a 24-bit
+// increment in every case.)
+function [23:0] ea_byte(input [23:0] base, input [2:0] n, input wrap);
+  reg [16:0] lo;
+  begin
+    lo = { 1'b0, base[15:0] } + { 14'd0, n };
+    ea_byte = { base[23:16] + { 7'd0, lo[16] & ~wrap }, lo[15:0] };
+  end
+endfunction
+
 // This block is the main CPU instruction execute state machine.
 always @(posedge clk) begin
   if (!button_reset)
@@ -472,6 +572,7 @@ always @(posedge clk) begin
           flags[FLAG_PENDING_INTERRUPT] <= 0;
           flags[FLAG_E16] <= 1;
           flags[FLAG_E8]  <= 1;
+          flags[FLAG_N]   <= 0; // was never set (X until the first N write)
           flags[FLAG_V]   <= 0;
           flags[FLAG_M]   <= 1;
           flags[FLAG_X]   <= 1;
@@ -525,8 +626,20 @@ always @(posedge clk) begin
           wb_count <= 0;
           ea <= 0;
           ea_indirect <= 0;
+          ea_wrap <= 1; // PBR:PC operands, D, S, PEI; cleared for data-bank modes
           size_imm <= size_m;
           is_sub <= 0;
+          dec_op <= 0;
+          // While X = 1 (8-bit index registers) the X and Y high
+          // bytes are 0, as on the 65816, whichever instruction set X: SEP,
+          // PLP, RTI (and XCE). This core has 32-bit index registers,
+          // so bits 31:8 are cleared, the same width rule as XCE. Done here,
+          // at the start of the next instruction, so every path is covered;
+          // nothing reads X or Y between the flag write and this state.
+          if (size_x == SIZE_8) begin
+            reg_x[31:8] <= 0;
+            reg_y[31:8] <= 0;
+          end
           affects_v <= 0;
           affects_c <= 0;
           affects_n <= 1;
@@ -554,7 +667,8 @@ always @(posedge clk) begin
                 state <= STATE_FETCH_ABSOLUTE_0;
               end else if (bbb == 3'b000 && aaa != OP_LDY && aaa != OP_CPY && aaa != OP_CPX) begin
                 case (aaa)
-                  OP_BRK: state <= STATE_HALTED;
+                  // BRK is a software interrupt (was STATE_HALTED forever).
+                  OP_BRK: begin_interrupt(16'hfffe, 16'hffe6, 16'hffd6);
                   OP_JSR:
                     begin
                       ea <= { pbr, pc };
@@ -574,7 +688,8 @@ always @(posedge clk) begin
               end else if (bbb == 3'b010) begin
                 if (aaa[2] == 0) begin
                   // PHP, PLP, PHA, PLA.
-                  result   <= aaa[1] == 1 ? reg_a  : flags[7:0];
+                  // PHP in emulation mode pushes bits 5 and 4 (B) as 1.
+                  result   <= aaa[1] == 1 ? reg_a  : (is_emulation_8 ? flags[7:0] | 8'h30 : flags[7:0]);
                   size_imm <= aaa[1] == 1 ? size_m : SIZE_8;
                   state    <= aaa[0] == 0 ? STATE_PUSH_0 : STATE_POP_0;
                 end else begin
@@ -629,6 +744,13 @@ always @(posedge clk) begin
                       next_state <= STATE_EXECUTE_00_0;
                       state <= STATE_FETCH_ABSOLUTE_0;
                     end
+                  // BIT dp,X (0x34) and STY dp,X (0x94) had no next
+                  // state (CPU hung in STATE_DECODE).
+                  OP_BIT, OP_STY:
+                    begin
+                      next_state <= STATE_EXECUTE_00_0;
+                      state <= STATE_FETCH_ABSOLUTE_0;
+                    end
                 endcase
               end else if (bbb == 3'b110) begin
                 // CLC, SEC, CLI, SEI, TYA, CLV, CLD, SED.
@@ -660,6 +782,14 @@ always @(posedge clk) begin
                   size_imm <= size_m;
                   next_state <= STATE_STZ;
                   state <= STATE_FETCH_ABSOLUTE_0;
+                end else if (aaa == OP_BIT || aaa == OP_LDY) begin
+                  // BIT abs,X (0x3C) and LDY abs,X (0xBC) had no next
+                  // state (CPU hung in STATE_DECODE).
+                  next_state <= STATE_EXECUTE_00_0;
+                  state <= STATE_FETCH_ABSOLUTE_0;
+                end else if (aaa == 3'b110) begin
+                  // JML [abs] (0xDC) had no next state (hung).
+                  state <= STATE_JMP_ABS_0;
                 end
               end else begin
                 if (aaa == OP_JMP && bbb == 3'b011) begin
@@ -727,7 +857,8 @@ always @(posedge clk) begin
                   // stx 0x100  8e  100 011 10
                   // ldx #5     a2  101 000 10
                   case (aaa)
-                    OP_COP: state <= STATE_ERROR;
+                    // COP is a software interrupt (was STATE_ERROR).
+                    OP_COP: begin_interrupt(16'hfff4, 16'hffe4, 16'hffd4);
                     OP_JSL:
                       begin
                         ea <= { pbr, pc };
@@ -736,7 +867,8 @@ always @(posedge clk) begin
                         next_state <= STATE_JUMP_LONG;
                         state <= STATE_FETCH_IMMEDIATE_0;
                       end
-                    OP_WDM: state <= STATE_ERROR;
+                    // WDM is a 2-byte NOP (was STATE_ERROR).
+                    OP_WDM: begin pc <= pc + 1; state <= STATE_FETCH_OP_0; end
                     OP_PER:
                       begin
                         ea <= { pbr, pc };
@@ -771,11 +903,16 @@ always @(posedge clk) begin
                       end
                     OP_TXS:
                       begin
-                        // FIXME: Are the sizes here correct?
-                        if (size_x == SIZE_8)
-                          sp[7:0] <= reg_x[7:0];
+                        // 65816 rules. Emulation: S = $01xx.
+                        // Native with 8-bit X: S = $00xx (the old S high
+                        // byte used to be kept). 16/32-bit X: S = X[15:0]
+                        // (S is 16 bits in this core).
+                        if (is_emulation_8)
+                          sp <= { 8'h01, reg_x[7:0] };
+                        else if (size_x == SIZE_8)
+                          sp <= { 8'h00, reg_x[7:0] };
                         else
-                          sp <= reg_x;
+                          sp <= reg_x[15:0];
 
                         state <= STATE_FETCH_OP_0;
                       end
@@ -799,7 +936,10 @@ always @(posedge clk) begin
                     next_state <= STATE_STZ;
                     state <= STATE_FETCH_ABSOLUTE_0;
                   end else begin
-                    state <= STATE_ERROR;
+                    // ASL/ROL/LSR/ROR/DEC/INC abs,X and LDX abs,Y
+                    // (0x1E/3E/5E/7E/DE/FE/BE; was STATE_ERROR).
+                    next_state <= STATE_EXECUTE_10_0;
+                    state <= STATE_FETCH_ABSOLUTE_0;
                   end
                 end else if (bbb == 3'b100) begin
                   // bbb == Indirect addressing mode (dp).
@@ -824,6 +964,7 @@ always @(posedge clk) begin
                       end
                     MODE_ABSOLUTE:   state <= STATE_FETCH_ABSOLUTE_0;
                     MODE_ABSOLUTE_X: state <= STATE_FETCH_ABSOLUTE_0;
+                    MODE_ABSOLUTE_Y: state <= STATE_FETCH_ABSOLUTE_0; // STX/LDX dp,Y
                     MODE_A:
                       begin
                         source <= reg_a;
@@ -853,34 +994,55 @@ always @(posedge clk) begin
                         begin
                           reg_a[7:0]  <= reg_a[15:8];
                           reg_a[15:8] <= reg_a[7:0];
-                          flags[FLAG_Z] <= reg_a[7:0] == 0;
-                          flags[FLAG_N] <= reg_a[7];
+                          // N/Z from the new low byte (old B), not the old A.
+                          flags[FLAG_Z] <= reg_a[15:8] == 0;
+                          flags[FLAG_N] <= reg_a[15];
                           state <= STATE_FETCH_OP_0;
                         end
                     endcase
 
+                    // PHD/PLD move 2 bytes, PHK/PHB/PLB 1 byte (these were
+                    // swapped: PHD pushed 1 byte, PHK/PHB/PLB 2).
                     if (aaa == OP_RTL)
                       size_imm <= 3;
                     else
-                      size_imm <= aaa == OP_PHD ? SIZE_8 : SIZE_16;
+                      size_imm <= (aaa == OP_PHD || aaa == OP_PLD) ? 2 : 1;
                   end
                 3'b110:
                   begin
                     case (aaa)
+                      // TCS/TCD always move 16 bits (65816), in emulation
+                      // S stays in page 1. They used to move only 8 bits when M = 1.
                       OP_TCS:
-                        if (size_m == SIZE_8)
-                          sp[7:0] <= reg_a[7:0];
-                        else
-                          sp[15:0] <= reg_a[15:0];
+                        sp[15:0] <= is_emulation_8 ? { 8'h01, reg_a[7:0] } : reg_a[15:0];
+                      // TSC/TDC always move all 16 bits of S/D into
+                      // the accumulator and set N/Z from that 16-bit value
+                      // (65816). With an 8 or 16-bit A the 16-bit "C" =
+                      // A[15:0] is written (A[31:16] kept, as for every other
+                      // 8/16-bit A write in this core); with a 32-bit A the
+                      // value is zero-extended to 32 bits. They used to write only
+                      // size_m bits (8 when M = 1) through WRITEBACK_A.
                       OP_TSC:
-                        result <= sp;
+                        begin
+                          if (size_m == SIZE_32)
+                            reg_a <= { 16'h0000, sp };
+                          else
+                            reg_a[15:0] <= sp;
+                          set_nz({ 16'h0000, sp }, SIZE_16);
+                        end
                       OP_TCD:
-                        if (size_m == SIZE_8)
-                          dr[7:0] <= reg_a[7:0];
-                        else
+                        begin
                           dr[15:0] <= reg_a[15:0];
+                          set_nz(reg_a, SIZE_16); // TCD sets N/Z (16-bit)
+                        end
                       OP_TDC:
-                        result <= dr;
+                        begin
+                          if (size_m == SIZE_32)
+                            reg_a <= { 16'h0000, dr };
+                          else
+                            reg_a[15:0] <= dr;
+                          set_nz({ 16'h0000, dr }, SIZE_16);
+                        end
                       OP_TXY:
                         result <= reg_x;
                       OP_TYX:
@@ -898,11 +1060,25 @@ always @(posedge clk) begin
                             flags[FLAG_V]   <= flag_e16;
                             flags[FLAG_E16] <= flag_v;
                           end
+
+                          // When this XCE leaves the CPU in emulation
+                          // mode (new E8 = C, new E16 = V, or E16 kept when
+                          // already in emulation) apply the 65816 rules: M = X
+                          // = 1, S high byte = 0x01, X and Y high bytes = 0
+                          // (bits 31:8 in this 32-bit core). A (and B) and D
+                          // are kept. XCE used to only swap the flags.
+                          if (flag_c && (is_emulation_8 || flag_v)) begin
+                            flags[FLAG_M] <= 1;
+                            flags[FLAG_X] <= 1;
+                            sp[15:8] <= 8'h01;
+                            reg_x[31:8] <= 0;
+                            reg_y[31:8] <= 0;
+                          end
                         end
                     endcase
 
-                    if (aaa == OP_TDC || aaa == OP_TSC)
-                      state <= STATE_WRITEBACK_A;
+                    if (aaa == OP_STP)
+                      state <= STATE_HALTED; // was overridden by FETCH_OP_0 below (STP was a NOP)
                     else if (aaa == OP_TYX)
                       state <= STATE_WRITEBACK_X;
                     else if (aaa == OP_TXY)
@@ -935,9 +1111,13 @@ always @(posedge clk) begin
                   end
             endcase
           endcase
+
+          // Memory operand of LDX/LDY/CPX/CPY at the X width.
+          if (index_mem_op) size_imm <= size_x;
         end
       STATE_FETCH_INDIRECT_0:
         begin
+          ea_wrap <= 0; // the data of every indirect mode is a data-bank address
           mem_address <= { pbr, pc };
           mem_bus_enable <= 1;
           pc <= pc + 1;
@@ -947,13 +1127,18 @@ always @(posedge clk) begin
         begin
           mem_bus_enable <= 0;
 
-          if (addressing_mode == MODE_INDIRECT_X)
-            case (size_x)
-              SIZE_8:  ea_indirect <= mem_read + dr + reg_x[7:0];
-              SIZE_16: ea_indirect <= mem_read + dr + reg_x[15:0];
-              SIZE_32: ea_indirect <= mem_read + dr + reg_x[31:0];
-            endcase
-          if (addressing_mode == MODE_INDIRECT_S_Y)
+          // (dp,X) adds X. The X term used to be overridden by
+          // the "else" below, so (dp,X) behaved as (dp). In emulation mode
+          // with DL = 0, dp + X wraps within the direct page (6502 zp wrap).
+          if (addressing_mode == MODE_INDIRECT_X) begin
+            if (is_emulation_8 && dr[7:0] == 0)
+              ea_indirect <= { dr[15:8], mem_read + reg_x[7:0] };
+            else
+              case (size_x)
+                SIZE_8:  ea_indirect <= mem_read + dr + reg_x[7:0];
+                default: ea_indirect <= mem_read + dr + reg_x[15:0];
+              endcase
+          end else if (addressing_mode == MODE_INDIRECT_S_Y)
             ea_indirect <= mem_read + sp;
           else
             ea_indirect[15:0] <= mem_read + dr;
@@ -962,11 +1147,24 @@ always @(posedge clk) begin
         end
       STATE_FETCH_INDIRECT_2:
         begin
-          if (is_emulation_8 == 0) ea[23:16] <= dbr;
+          // The data bank is DBR in every mode, emulation included
+          // (65816: PLB works there too); it used to be bank 0 in emulation.
+          ea[23:16] <= dbr;
 
-          // FIXME: Is this correct?
-          mem_address <= { dbr, ea_indirect };
-          ea_indirect <= ea_indirect + 1;
+          // The pointer of (dp), (dp,X), (dp),Y, [dp], [dp],Y and
+          // (sr,S),Y is a direct-page or stack address, so it is read from
+          // bank 0 (65816, like the direct page); the data bank (DBR, or the
+          // third pointer byte for [dp]) only applies to the data. The
+          // pointer used to be read from {DBR, ea_indirect}.
+          mem_address <= { 8'h00, ea_indirect };
+          // in emulation mode with DL = 0 the 16-bit pointer of (dp),
+          // (dp,X) and (dp),Y wraps within the direct page (6502: ($FF),Y
+          // takes its high byte from $00).
+          if (is_emulation_8 && dr[7:0] == 0 && indirect_total == 1 &&
+              addressing_mode != MODE_INDIRECT_S_Y)
+            ea_indirect <= { ea_indirect[15:8], ea_indirect[7:0] + 8'd1 };
+          else
+            ea_indirect <= ea_indirect + 1;
           mem_bus_enable <= 1;
           state <= STATE_FETCH_INDIRECT_3;
         end
@@ -1005,9 +1203,15 @@ always @(posedge clk) begin
         begin
           // MODE_ZP and MODE_ABSOLUTE are the same, the difference is
           // extra_bytes.
-          if (addressing_mode == MODE_ZP &&
-              absolute_count != 1 &&
-              is_emulation_8 == 0) begin
+          // abs,X and abs,Y (MODE_ABSOLUTE_X/Y with 2 operand
+          // bytes) also address DBR:abs + index in native mode; they used
+          // bank 0. The direct-page forms (dp,X, dp,Y) get
+          // bank 0 in STATE_FETCH_INDEXED, and the long forms (3 operand
+          // bytes) replace the bank with their third byte.
+          // In emulation mode as well (was native mode only).
+          if ((addressing_mode == MODE_ZP || addressing_mode == MODE_ABSOLUTE_X ||
+               addressing_mode == MODE_ABSOLUTE_Y) &&
+              absolute_count != 1) begin
             ea[23:16] <= dbr;
           end
 
@@ -1021,6 +1225,9 @@ always @(posedge clk) begin
       STATE_FETCH_ABSOLUTE_1:
         begin
           mem_bus_enable <= 0;
+          // One operand byte = dp, dp,X, dp,Y or sr,S (bank 0, wraps);
+          // two or three = abs, abs,X, abs,Y, long, long,X (carry).
+          ea_wrap <= extra_bytes == 1;
 
           case (absolute_count)
             1: ea[7:0]   <= mem_read;
@@ -1044,16 +1251,33 @@ always @(posedge clk) begin
         end
       STATE_FETCH_DIRECT_PAGE:
         begin
-          if (! is_emulation_8) ea <= ea + dr;
+          // direct page is D + offset in bank 0, in every mode
+          // (D used to be ignored in emulation mode, bank = DBR in native mode).
+          ea <= { 8'h00, dr + { 8'h00, ea[7:0] } };
           state <= STATE_FETCH_IMMEDIATE_0;
         end
       STATE_FETCH_STACK_INDEXED:
         begin
-          ea <= ea + sp;
+          // S + sr is a 16-bit sum in bank 0 (W65C832 datasheet 3.5.22);
+          // the 24-bit ea + sp carried into bank 1.
+          ea <= { 8'h00, sp + { 8'h00, ea[7:0] } };
           state <= STATE_FETCH_IMMEDIATE_0;
         end
       STATE_FETCH_INDEXED:
         begin
+          if (extra_bytes == 1) begin
+            // dp,X / dp,Y: D + offset + index in bank 0. In emulation
+            // mode with DL = 0 the index wraps within the direct page, as
+            // zp,X/zp,Y wrap in zero page on the 6502. (D was not added and
+            // the index did not wrap.)
+            if (is_emulation_8 && dr[7:0] == 0)
+              ea <= { 8'h00, dr[15:8], ea[7:0] + offset[7:0] };
+            else
+              case (size_x)
+                SIZE_8:  ea <= { 8'h00, dr + { 8'h00, ea[7:0] } + { 8'h00, offset[7:0] } };
+                default: ea <= { 8'h00, dr + { 8'h00, ea[7:0] } + offset[15:0] };
+              endcase
+          end else
           case (size_x)
             SIZE_8:  ea <= ea + offset[7:0];
             SIZE_16: ea <= ea + offset[15:0];
@@ -1064,7 +1288,7 @@ always @(posedge clk) begin
         end
       STATE_FETCH_IMMEDIATE_0:
         begin
-          mem_address <= ea + immediate_count;
+          mem_address <= ea_byte(ea, immediate_count, ea_wrap); // was ea + immediate_count
           mem_bus_enable <= 1;
           immediate_count <= immediate_count + 1;
           state <= STATE_FETCH_IMMEDIATE_1;
@@ -1098,8 +1322,12 @@ always @(posedge clk) begin
 
             wb <= 0;
             affects_n <= 0;
-            flags[FLAG_N] <= source[7];
-            flags[FLAG_V] <= source[6];
+            // N, V = top two bits of the operand for 16/32-bit M.
+            case (size_m)
+              SIZE_8:  begin flags[FLAG_N] <= source[7];  flags[FLAG_V] <= source[6];  end
+              SIZE_16: begin flags[FLAG_N] <= source[15]; flags[FLAG_V] <= source[14]; end
+              default: begin flags[FLAG_N] <= source[31]; flags[FLAG_V] <= source[30]; end
+            endcase
           end else if (aaa == OP_CPY || aaa == OP_LDY || aaa == OP_STY) begin
             case (size_x)
               SIZE_8:  temp <= { 24'b0, reg_y[7:0]  };
@@ -1121,7 +1349,7 @@ always @(posedge clk) begin
           if (aaa == OP_JMP || aaa == OP_JMP_IND) begin
             state <= STATE_FETCH_OP_0;
           end else if (aaa == OP_JSR && bbb == 3'b000) begin
-            result <= pc[15:0];
+            result <= pc[15:0] - 16'd1; // JSR pushes the address of its last byte
             state <= STATE_PUSH_0;
           end else begin
             state <= STATE_EXECUTE_00_1;
@@ -1135,8 +1363,8 @@ always @(posedge clk) begin
             //OP_JMP_IND: result <= temp ^ source;
             OP_STY: result <= temp;
             OP_LDY: result <= source;
-            OP_CPY: begin result <= temp - source; wb <= 0; affects_c <= 1; end
-            OP_CPX: begin result <= temp - source; wb <= 0; affects_c <= 1; end
+            OP_CPY: begin result <= temp - source; wb <= 0; affects_c <= 1; is_sub <= 1; end // is_sub
+            OP_CPX: begin result <= temp - source; wb <= 0; affects_c <= 1; is_sub <= 1; end // is_sub
           endcase
 
           if (aaa == OP_STY) begin
@@ -1164,15 +1392,18 @@ always @(posedge clk) begin
             OP_EOR: result <= temp ^ source;
             OP_ADC:
               begin
+                // Decimal mode (D was ignored): STATE_DECIMAL below.
                 result <= temp + source + flag_c;
+                dec_op <= flag_d;
+                dec_cy <= flag_c;
                 affects_c <= 1;
                 affects_v <= 1;
               end
             OP_STA:
               if (bbb == 3'b010) begin
                 // OP_BIT_IMM: bit #imm
-                flags[FLAG_N] <= source[7];
-                flags[FLAG_V] <= source[6];
+                // BIT #imm changes only Z (65C02/65816); it used to also
+                // copy bits 7/6 into N/V.
                 affects_n <= 0;
                 wb <= 0;
                 result <= temp & source;
@@ -1189,7 +1420,10 @@ always @(posedge clk) begin
               end
             OP_SBC:
               begin
+                // Decimal mode (D was ignored): STATE_DECIMAL below.
                 result <= temp - source - 1 + flag_c;
+                dec_op <= flag_d;
+                dec_cy <= ~flag_c;
                 is_sub <= 1;
                 affects_c <= 1;
                 affects_v <= 1;
@@ -1197,10 +1431,31 @@ always @(posedge clk) begin
           endcase
 
           // wb_state should always be STATE_WRITEBACK_A.
+          dec_i <= 0;
           if (aaa == OP_STA && bbb != 3'b010)
             state <= STATE_WRITEBACK_MEM_0;
+          else if (flag_d && (aaa == OP_ADC || aaa == OP_SBC))
+            state <= STATE_DECIMAL;
           else
             state <= wb_state;
+        end
+      STATE_DECIMAL:
+        begin
+          // one BCD digit of a decimal ADC/SBC (see dec_* above). The
+          // first step still sees the binary result: SBC takes V from it.
+          if (dec_i == 0) begin
+            result <= 0;
+            if (dec_sub) dec_v <= (dec_a_msb != dec_b_msb) && (dec_r_msb != dec_a_msb);
+          end
+          result[{ dec_i, 2'b00 } +: 4] <= dec_r_d;
+          dec_cy <= dec_adj;
+          if (dec_last) begin
+            dec_c <= dec_sub ? ~dec_adj : dec_adj;
+            if (!dec_sub) dec_v <= (dec_a_msb == dec_b_msb) && (dec_t[3] != dec_a_msb);
+            state <= wb_state;
+          end else begin
+            dec_i <= dec_i + 3'd1;
+          end
         end
       STATE_EXECUTE_10_0:
         begin
@@ -1274,7 +1529,7 @@ always @(posedge clk) begin
             SIZE_8:
               begin
                 if (wb == 1) reg_a[7:0] <= result[7:0];
-                if (affects_c) flags[FLAG_C] <= result[8];
+                if (affects_c) flags[FLAG_C] <= result[8] ^ is_sub; // 6502 carry (C = no borrow) after CMP/SBC
                 flags[FLAG_Z] <= result[7:0] == 0;
                 if (affects_n) flags[FLAG_N] <= result[7];
                 if (affects_v) flags[FLAG_V] <= temp[7] == (source[7] ^ is_sub) && result[7] != temp[7];
@@ -1282,7 +1537,7 @@ always @(posedge clk) begin
             SIZE_16:
               begin
                 if (wb == 1) reg_a[15:0] <= result[15:0];
-                if (affects_c) flags[FLAG_C] <= result[16];
+                if (affects_c) flags[FLAG_C] <= result[16] ^ is_sub; // 6502 carry (C = no borrow) after CMP/SBC
                 flags[FLAG_Z] <= result[15:0] == 0;
                 if (affects_n) flags[FLAG_N] <= result[15];
                 if (affects_v) flags[FLAG_V] <= temp[15] == (source[15] ^ is_sub) && result[15] != temp[15];
@@ -1290,12 +1545,18 @@ always @(posedge clk) begin
             SIZE_32:
               begin
                 if (wb == 1) reg_a[31:0] <= result[31:0];
-                if (affects_c) flags[FLAG_C] <= result[32];
+                if (affects_c) flags[FLAG_C] <= result[32] ^ is_sub; // 6502 carry (C = no borrow) after CMP/SBC
                 flags[FLAG_Z] <= result[31:0] == 0;
                 if (affects_n) flags[FLAG_N] <= result[31];
                 if (affects_v) flags[FLAG_V] <= temp[31] == (source[31] ^ is_sub) && result[31] != temp[31];
               end
           endcase
+
+          // decimal ADC/SBC: C and V from the BCD unit.
+          if (dec_op) begin
+            flags[FLAG_C] <= dec_c;
+            flags[FLAG_V] <= dec_v;
+          end
 
           state <= STATE_FETCH_OP_0;
         end
@@ -1305,18 +1566,21 @@ always @(posedge clk) begin
             SIZE_8:
               begin
                 if (wb == 1) reg_x[7:0] <= result[7:0];
+                if (affects_c) flags[FLAG_C] <= result[8] ^ is_sub; // CPX/CPY set C
                 flags[FLAG_Z] <= result[7:0] == 0;
                 flags[FLAG_N] <= result[7];
               end
             SIZE_16:
               begin
                 if (wb == 1) reg_x[15:0] <= result[15:0];
+                if (affects_c) flags[FLAG_C] <= result[16] ^ is_sub; // CPX/CPY set C
                 flags[FLAG_Z] <= result[15:0] == 0;
                 flags[FLAG_N] <= result[15];
               end
             SIZE_32:
               begin
                 if (wb == 1) reg_x[31:0] <= result[31:0];
+                if (affects_c) flags[FLAG_C] <= result[32] ^ is_sub; // CPX/CPY set C
                 flags[FLAG_Z] <= result[31:0] == 0;
                 flags[FLAG_N] <= result[31];
               end
@@ -1330,18 +1594,21 @@ always @(posedge clk) begin
             SIZE_8:
               begin
                 if (wb == 1) reg_y[7:0] <= result[7:0];
+                if (affects_c) flags[FLAG_C] <= result[8] ^ is_sub; // CPX/CPY set C
                 flags[FLAG_Z] <= result[7:0] == 0;
                 flags[FLAG_N] <= result[7];
               end
             SIZE_16:
               begin
                 if (wb == 1) reg_y[15:0] <= result[15:0];
+                if (affects_c) flags[FLAG_C] <= result[16] ^ is_sub; // CPX/CPY set C
                 flags[FLAG_Z] <= result[15:0] == 0;
                 flags[FLAG_N] <= result[15];
               end
             SIZE_32:
               begin
                 if (wb == 1) reg_y[31:0] <= result[31:0];
+                if (affects_c) flags[FLAG_C] <= result[32] ^ is_sub; // CPX/CPY set C
                 flags[FLAG_Z] <= result[31:0] == 0;
                 flags[FLAG_N] <= result[31];
               end
@@ -1354,21 +1621,21 @@ always @(posedge clk) begin
           case (size_m)
             SIZE_8:
               begin
-                if (affects_c) flags[FLAG_C] <= result[8];
+                if (affects_c) flags[FLAG_C] <= result[8] ^ is_sub; // 6502 carry (C = no borrow) after CMP/SBC
                 flags[FLAG_Z] <= result[7:0] == 0;
                 flags[FLAG_N] <= result[7];
                 if (affects_v) flags[FLAG_V] <= temp[7] == (source[7] ^ is_sub) && result[7] != temp[7];
               end
             SIZE_16:
               begin
-                if (affects_c) flags[FLAG_C] <= result[16];
+                if (affects_c) flags[FLAG_C] <= result[16] ^ is_sub; // 6502 carry (C = no borrow) after CMP/SBC
                 flags[FLAG_Z] <= result[15:0] == 0;
                 flags[FLAG_N] <= result[15];
                 if (affects_v) flags[FLAG_V] <= temp[15] == (source[15] ^ is_sub) && result[15] != temp[15];
               end
             SIZE_32:
               begin
-                if (affects_c) flags[FLAG_C] <= result[32];
+                if (affects_c) flags[FLAG_C] <= result[32] ^ is_sub; // 6502 carry (C = no borrow) after CMP/SBC
                 flags[FLAG_Z] <= result[31:0] == 0;
                 flags[FLAG_N] <= result[31];
                 if (affects_v) flags[FLAG_V] <= temp[31] == (source[31] ^ is_sub) && result[31] != temp[31];
@@ -1381,7 +1648,7 @@ always @(posedge clk) begin
         begin
           mem_bus_enable <= 1;
           mem_write_enable <= 1;
-          mem_address <= ea + wb_count;
+          mem_address <= ea_byte(ea, wb_count, ea_wrap); // was ea + wb_count
 
           case (wb_count)
             0: mem_write <= result[7:0];
@@ -1451,7 +1718,8 @@ always @(posedge clk) begin
       STATE_SET_FLAGS_1:
         begin
           case (aaa)
-            OP_REP: flags[7:0] <= flags[7:0] & ~mem_read;
+            // in emulation mode M and X (bits 5, 4) cannot be cleared.
+            OP_REP: flags[7:0] <= (flags[7:0] & ~mem_read) | (is_emulation_8 ? 8'h30 : 8'h00);
             OP_SEP: flags[7:0] <= flags[7:0] | mem_read;
           endcase
 
@@ -1477,7 +1745,7 @@ always @(posedge clk) begin
           endcase
 
           push_count <= push_count - 1;
-          sp <= sp - 1;
+          sp <= sp_dec; // page-1 wrap in emulation mode
           state <= STATE_PUSH_2;
         end
       STATE_PUSH_2:
@@ -1485,17 +1753,24 @@ always @(posedge clk) begin
           mem_bus_enable <= 0;
           mem_write_enable <= 0;
 
-          if (push_count == 0)
-            state <= STATE_FETCH_OP_0;
-          else
+          if (push_count == 0) begin
+            if (instruction == 8'h00 || instruction == 8'h02) begin
+              // BRK/COP: read the vector (ea) into PC, PBR = 0.
+              source <= 0;
+              size_imm <= 2;
+              next_state <= STATE_JUMP_LONG;
+              state <= STATE_FETCH_IMMEDIATE_0;
+            end else
+              state <= STATE_FETCH_OP_0;
+          end else
             state <= STATE_PUSH_1;
         end
       STATE_POP_0:
         begin
-          mem_address <= sp + 1;
+          mem_address <= sp_inc; // page-1 wrap in emulation mode
           mem_bus_enable <= 1;
           pop_count <= pop_count + 1;
-          sp <= sp + 1;
+          sp <= sp_inc;
           state <= STATE_POP_1;
         end
       STATE_POP_1:
@@ -1521,11 +1796,12 @@ always @(posedge clk) begin
               case (bbb)
                 3'b000:
                   case (aaa)
-                    OP_RTS: pc[15:0] <= source[15:0];
+                    OP_RTS: pc[15:0] <= source[15:0] + 16'd1; // pulled address + 1
                   endcase
                 3'b010:
                   case (aaa)
-                    OP_PLP: flags[7:0] <= source[7:0];
+                    // in emulation mode bits 5 (M) and 4 (X/B) stay 1.
+                    OP_PLP: flags[7:0] <= is_emulation_8 ? (source[7:0] | 8'h30) : source[7:0];
                     OP_PLA:
                       case (size_m)
                         SIZE_8:  reg_a[7:0]  <= source[7:0];
@@ -1556,12 +1832,18 @@ always @(posedge clk) begin
               case (bbb)
                 3'b010:
                   case (aaa)
-                    OP_RTL: { pbr, pc } <= source[23:0];
+                    OP_RTL: begin pbr <= source[23:16]; pc <= source[15:0] + 16'd1; end // + 1
                     OP_PLD: dr <= source;
                     OP_PLB: dbr <= source;
                   endcase
               endcase
           endcase
+
+          // PLA, PLX, PLY, PLB, PLD set N and Z (they used to leave them unchanged).
+          if (cc == 2'b00 && bbb == 3'b010 && aaa == OP_PLA) set_nz(source, size_m);
+          if (cc == 2'b10 && bbb == 3'b110 && (aaa == OP_PLX || aaa == OP_PLY)) set_nz(source, size_x);
+          if (cc == 2'b11 && bbb == 3'b010 && aaa == OP_PLB) set_nz(source, SIZE_8);
+          if (cc == 2'b11 && bbb == 3'b010 && aaa == OP_PLD) set_nz(source, SIZE_16);
 
           state <= STATE_FETCH_OP_0;
         end
@@ -1569,7 +1851,7 @@ always @(posedge clk) begin
         begin
           pbr <= source[23:16];
           pc[15:0] <= source[15:0];
-          result <= { pbr, pc[15:0] };
+          result <= { pbr, pc[15:0] - 16'd1 }; // JSL pushes PC-1
           size_imm <= 3;
 
           if (aaa == OP_JSL)
@@ -1579,8 +1861,12 @@ always @(posedge clk) begin
         end
       STATE_CALC_PER:
         begin
-          //result <= pc[15:0] + source[15:0];
-          result <= source[15:0];
+          // PER (0x62) pushes PC + 16-bit displacement; PEA/PEI push
+          // the operand (PER used to push the raw displacement).
+          if (cc == 2'b10)
+            result <= pc[15:0] + source[15:0];
+          else
+            result <= source[15:0];
           state <= STATE_PUSH_0;
         end
       STATE_CALC_PEI_0:
@@ -1592,16 +1878,16 @@ always @(posedge clk) begin
         end
       STATE_CALC_PEI_1:
         begin
-          ea <= mem_read;
+          ea <= { 8'h00, dr + { 8'h00, mem_read } }; // PEI reads (D + dp); D used to be ignored
           mem_bus_enable <= 0;
           state <= STATE_FETCH_IMMEDIATE_0;
         end
       STATE_RTI_0:
         begin
-          mem_address <= sp + 1;
+          mem_address <= sp_inc; // page-1 wrap in emulation mode
           mem_bus_enable <= 1;
           immediate_count <= immediate_count + 1;
-          sp <= sp + 1;
+          sp <= sp_inc;
           state <= STATE_RTI_1;
         end
       STATE_RTI_1:
@@ -1609,7 +1895,8 @@ always @(posedge clk) begin
           mem_bus_enable <= 0;
 
           case (immediate_count)
-            1: flags    <= mem_read;
+            // only P[7:0]; this used to zero-extend into E16/E8 (left emulation mode).
+            1: flags[7:0] <= is_emulation_8 ? (mem_read | 8'h30) : mem_read;
             2: pc[7:0]  <= mem_read;
             3: pc[15:8] <= mem_read;
             4: pbr[7:0] <= mem_read;
@@ -1640,15 +1927,21 @@ always @(posedge clk) begin
         end
       STATE_MOVE_BLOCK_1:
         begin
+          // The first operand byte is the destination bank (it also
+          // becomes DBR), the second the source bank (W65C816S datasheet
+          // 3.5.9: opcode, dstbnk, srcbnk; W65C832 datasheet 3.5.24, 8.19).
+          // The assembler syntax stays "mvn src,dst". The source bank used
+          // to be read first. The 65832 form with a 32-bit index has no
+          // bank operands (above).
           case (immediate_count)
             0:
               begin
-                block_source <= mem_read;
+                dbr <= mem_read;
                 state <= STATE_MOVE_BLOCK_0;
               end
             1:
               begin
-                dbr <= mem_read;
+                block_source <= mem_read;
                 state <= STATE_MOVE_BLOCK_2;
               end
           endcase
@@ -1688,30 +1981,63 @@ always @(posedge clk) begin
           mem_bus_enable <= 0;
           mem_write_enable <= 0;
 
-          if (bbb == 3'b101) begin
-            reg_x[15:0] <= reg_x[15:0] + 1;
-            reg_y[15:0] <= reg_y[15:0] + 1;
-          end else begin
-            reg_x[15:0] <= reg_x[15:0] - 1;
-            reg_y[15:0] <= reg_y[15:0] - 1;
-          end
+          // X and Y step at their register width. 8-bit index
+          // (X = 1): X/Y[7:0] wrap $FF <-> $00 within page 0 of the bank
+          // (65816; X/Y[31:8] stay 0). 16-bit: X/Y[15:0]. 32-bit (65832
+          // 1-byte form): the full registers, so the 24-bit addresses cross
+          // 64K banks. X/Y[15:0] used to step in every case.
+          case (size_x)
+            SIZE_8:
+              if (bbb == 3'b101) begin
+                reg_x[7:0] <= reg_x[7:0] + 8'd1;
+                reg_y[7:0] <= reg_y[7:0] + 8'd1;
+              end else begin
+                reg_x[7:0] <= reg_x[7:0] - 8'd1;
+                reg_y[7:0] <= reg_y[7:0] - 8'd1;
+              end
+            SIZE_32:
+              if (bbb == 3'b101) begin
+                reg_x <= reg_x + 1;
+                reg_y <= reg_y + 1;
+              end else begin
+                reg_x <= reg_x - 1;
+                reg_y <= reg_y - 1;
+              end
+            default:
+              if (bbb == 3'b101) begin
+                reg_x[15:0] <= reg_x[15:0] + 1;
+                reg_y[15:0] <= reg_y[15:0] + 1;
+              end else begin
+                reg_x[15:0] <= reg_x[15:0] - 1;
+                reg_y[15:0] <= reg_y[15:0] - 1;
+              end
+          endcase
 
-          if (size_x == SIZE_32)
+          // The count. The 65832 1-byte form (32-bit index) with
+          // 32-bit A counts with all of A; otherwise the count is the 16-bit
+          // C (A[15:0], 65816) and A[31:16] is kept (8/16-bit A width rule).
+          // All of A used to be decremented with a 32-bit index, but the loop
+          // ended on A[15:0] = 0.
+          if (size_x == SIZE_32 && size_m == SIZE_32) begin
             reg_a <= reg_a - 1;
-          else
+            if (reg_a == 0)
+              state <= STATE_FETCH_OP_0;
+            else
+              state <= STATE_MOVE_BLOCK_2;
+          end else begin
             reg_a[15:0] <= reg_a[15:0] - 1;
-
-          if (reg_a[15:0] == 0)
-            state <= STATE_FETCH_OP_0;
-          else
-            state <= STATE_MOVE_BLOCK_2;
+            if (reg_a[15:0] == 0)
+              state <= STATE_FETCH_OP_0;
+            else
+              state <= STATE_MOVE_BLOCK_2;
+          end
         end
       STATE_TEST_BITS:
         begin
           case (size_m)
             SIZE_8:
               begin
-                flags[FLAG_Z] <= source[7:0]  & reg_a[7:0]  == 0;
+                flags[FLAG_Z] <= (source[7:0] & reg_a[7:0]) == 0; // parenthesised (== binds tighter than &)
 
                 if (bbb[2] == 0)
                   result[7:0] <= source[7:0] |  reg_a[7:0];
@@ -1720,7 +2046,7 @@ always @(posedge clk) begin
               end
             SIZE_16:
               begin
-                flags[FLAG_Z] <= source[15:0] & reg_a[15:0] == 0;
+                flags[FLAG_Z] <= (source[15:0] & reg_a[15:0]) == 0; // parenthesised (== binds tighter than &)
 
                 if (bbb[2] == 0)
                   result[15:0] <= source[15:0] |  reg_a[15:0];
@@ -1729,7 +2055,7 @@ always @(posedge clk) begin
               end
             SIZE_32:
               begin
-                flags[FLAG_Z] <= source[31:0] & reg_a[31:0] == 0;
+                flags[FLAG_Z] <= (source[31:0] & reg_a[31:0]) == 0; // parenthesised (== binds tighter than &)
 
                 if (bbb[2] == 0)
                   result[31:0] <= source[31:0] |  reg_a[31:0];
@@ -1753,7 +2079,7 @@ always @(posedge clk) begin
             ea_indirect[7:0] <= mem_read;
             state <= STATE_JMP_ABS_0;
           end else begin
-            if (bbb == 3'b011) begin
+            if (bbb == 3'b011 || instruction == 8'hdc) begin // JML [abs] not indexed
               ea_indirect[15:8] <= mem_read;
               state <= STATE_JMP_ABS_2;
             end else begin
@@ -1772,8 +2098,9 @@ always @(posedge clk) begin
         end
       STATE_JMP_ABS_2:
         begin
-          // FIXME: Is "pbr" correct here?
-          mem_address <= { pbr, ea_indirect };
+          // JMP (abs) and JML [abs] read the pointer from bank 0,
+          // JMP/JSR (abs,X) from the program bank (65816).
+          mem_address <= { (bbb == 3'b011 || instruction == 8'hdc) ? 8'h00 : pbr, ea_indirect };
           mem_bus_enable <= 1;
           ea_indirect <= ea_indirect + 1;
           state <= STATE_JMP_ABS_3;
@@ -1783,13 +2110,21 @@ always @(posedge clk) begin
           if (immediate_count == 0) begin
             source[7:0] <= mem_read;
             state <= STATE_JMP_ABS_2;
+          end else if (instruction == 8'hdc && immediate_count == 1) begin
+            // JML [abs]: third pointer byte is the new PBR.
+            source[15:8] <= mem_read;
+            state <= STATE_JMP_ABS_2;
+          end else if (instruction == 8'hdc) begin
+            pbr <= mem_read;
+            pc <= source[15:0];
+            state <= STATE_FETCH_OP_0;
           end else begin
             pc <= { mem_read, source[7:0] };
 
             if (aaa[2] == 1) begin
               // JSR.
               size_imm <= 2;
-              result <= pc[15:0];
+              result <= pc[15:0] - 16'd1; // JSR (abs,X) pushes PC-1
               state <= STATE_PUSH_0;
             end else begin
               state <= STATE_FETCH_OP_0;
