@@ -148,12 +148,21 @@ always @ * begin
             end
           3'b101:
             begin
-              mode <= MODE_INDEXED_X;
+              // STX dp,Y (0x96) and LDX dp,Y (0xB6) index with Y.
+              if (aaa == 3'b100 || aaa == 3'b101)
+                mode <= MODE_ABSOLUTE_Y;
+              else
+                mode <= MODE_INDEXED_X;
               extra_bytes <= 1;
             end
           3'b111:
             begin
-              mode <= MODE_ABSOLUTE_Y;
+              // Only LDX abs,Y (0xBE) uses Y; ASL/ROL/LSR/ROR/DEC/INC
+              // abs,X and STZ abs,X use X (was MODE_ABSOLUTE_Y for all).
+              if (aaa == 3'b101)
+                mode <= MODE_ABSOLUTE_Y;
+              else
+                mode <= MODE_ABSOLUTE_X;
               extra_bytes <= 2;
             end
           default:

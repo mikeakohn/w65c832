@@ -27,7 +27,10 @@ start:
   pha
   plb
   ; Full address with dbr is 01_0000. Should be on SD card.
-  lda 0x0000
+  ; A direct page operand (lda 0x0000 assembles as A5 00) is D + dp in
+  ; bank 0, not in the DBR bank, so force absolute (AD 00 00), which uses
+  ; DBR = 01.
+  lda !0x0000
   cmp.b #0x50
   CHECK_EQUAL
 
@@ -178,6 +181,85 @@ start:
   cmp.b #0x00
   CHECK_EQUAL
 
+  ;; The object code is opcode, DESTINATION bank, SOURCE bank (W65C816S
+  ;; datasheet 3.5.9), the syntax "mvn src,dst". Tests 1, 2 and 4 use the
+  ;; assembler (they need a naken_asm that emits that order); tests 5 and 6
+  ;; pin the bytes themselves; test 7 checks the bytes naken_asm emits.
+
+  ;; Test 5: 16 bit mvn as raw WDC bytes 54 00 01 (dst 00, src 01).
+  SET_M16_X16_FULL
+  lda.w #1
+  ldx.w #0x1000
+  ldy.w #0x0040
+  .db 0x54, 0x00, 0x01
+  SET_M8_X32_FULL
+
+  cmp.b #0xff
+  CHECK_EQUAL
+  cpx.l #0x1002
+  CHECK_EQUAL
+  cpy.l #0x0042
+  CHECK_EQUAL
+
+  phb
+  pla
+  cmp.b #0x00
+  CHECK_EQUAL
+
+  lda 0x40
+  cmp.b #0x50
+  CHECK_EQUAL
+
+  lda 0x41
+  cmp.b #0x41
+  CHECK_EQUAL
+
+  ;; Test 6: 8 bit mvp as raw WDC bytes 44 00 01 (dst 00, src 01).
+  SET_M32_X32_FULL
+  ldx.l #0
+  ldy.l #0
+  lda.l #1
+  SET_M8_X8
+  ldx.b #0x0b
+  ldy.b #0x56
+  .db 0x44, 0x00, 0x01
+  SET_M8_X32_FULL
+
+  cmp.b #0xff
+  CHECK_EQUAL
+  cpx.l #0x0009
+  CHECK_EQUAL
+  cpy.l #0x0054
+  CHECK_EQUAL
+
+  phb
+  pla
+  cmp.b #0x00
+  CHECK_EQUAL
+
+  ;; source 01:000b/000a = SD block 128 "PAGE 128--" bytes 11 and 10
+  lda 0x56
+  cmp.b #0x31
+  CHECK_EQUAL
+
+  lda 0x55
+  cmp.b #0x30
+  CHECK_EQUAL
+
+  ;; Test 7: the assembler emits "mvn 0x12, 0x34" (src 12, dst 34) as 54 34 12.
+  lda mvn_bytes + 1
+  cmp.b #0x34
+  CHECK_EQUAL
+  lda mvn_bytes + 2
+  cmp.b #0x12
+  CHECK_EQUAL
+  lda mvp_bytes + 1
+  cmp.b #0x34
+  CHECK_EQUAL
+  lda mvp_bytes + 2
+  cmp.b #0x12
+  CHECK_EQUAL
+
 loop:
   ;; LED on.
   lda.b #0x01
@@ -203,3 +285,8 @@ error:
   pla
   brk
 
+;; Test 7: never executed, only read as data.
+mvn_bytes:
+  mvn 0x12, 0x34
+mvp_bytes:
+  mvp 0x12, 0x34
